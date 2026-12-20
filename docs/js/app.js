@@ -1,6 +1,6 @@
-import * as api from './api.js?v=7';
-import * as store from './store.js?v=7';
-import * as scanner from './scanner.js?v=7';
+import * as api from './api.js?v=10';
+import * as store from './store.js?v=10';
+import * as scanner from './scanner.js?v=10';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -166,6 +166,8 @@ async function scanLoop() {
             last = { key, time: Date.now() };
             document.querySelector('.camera').classList.add('found');
             navigator.vibrate?.(60);
+            scanStatus('Nummer erkannt – lese Kartentext …');
+            await enrich(parsed, scanner.captureCard(video, frame));
             await lookup(parsed, { auto: true });
             setTimeout(() => document.querySelector('.camera').classList.remove('found'), 800);
           }
@@ -198,30 +200,41 @@ function renderScanResults() {
   renderCandidates($('#scan-results'), resultFilter === 'all' ? lastResults : lastResults.filter(c => c.lang === resultFilter));
 }
 
+/** Kartentext lesen: Sprache bestimmen (bei "Automatisch") und Text für den Namensabgleich merken */
+async function enrich(parsed, canvas) {
+  if (!canvas) return;
+  const chosen = store.getSettings().scanLang || 'auto';
+  try {
+    const det = await scanner.detectCardLanguage(canvas, msg => scanStatus(msg), chosen === 'auto');
+    parsed.cardText = det.text;
+    if (chosen === 'auto' && !parsed.lang && det.lang) parsed.lang = det.lang;
+  } catch { /* ohne Zusatzinfos weiter */ }
+}
+
 async function lookup(parsed, { auto = false } = {}) {
   let label = `${parsed.prefix}${String(parsed.num).padStart(3, '0')}/${parsed.prefix}${parsed.total}`;
-  scanStatus(`Erkannt: ${label} – suche Karte in allen Sprachen …`);
+  scanStatus(`Erkannt: ${label} – suche Karte …`);
   const out = $('#scan-results');
   $('#scan-filter').innerHTML = '';
   out.innerHTML = '<div class="spinner"></div>';
   try {
     const chosen = store.getSettings().scanLang || 'auto';
+    const eff = chosen === 'auto' ? parsed.lang || null : chosen;
     let list;
-    if (chosen === 'auto') {
-      list = await api.findByNumber(parsed, parsed.lang || store.getSettings().lang);
-      // Sprache am Kartentext erkannt → nur diese Sprache zeigen (wenn vorhanden)
-      if (parsed.lang) {
-        const same = list.filter(c => c.lang === parsed.lang);
-        if (same.length) list = same;
-      }
-    } else if (api.ASIA_LANGS.includes(chosen)) {
-      list = await api.findByNumber(parsed, chosen, [chosen]);
-    } else {
+    if (eff && api.ASIA_LANGS.includes(eff)) {
+      list = await api.findByNumber(parsed, eff, [eff]);
+    } else if (eff) {
       // europäische Sprache: Karte in dieser Sprache, sonst englische Daten als Ersatz
-      list = (await api.findByNumber(parsed, chosen)).filter(c => api.INTL_LANGS.includes(c.lang))
-        .map(c => (c.lang === chosen ? c : { ...c, lang: chosen, dataLang: c.lang }));
+      list = (await api.findByNumber(parsed, eff)).filter(c => api.INTL_LANGS.includes(c.lang))
+        .map(c => (c.lang === eff ? c : { ...c, lang: eff, dataLang: c.lang }));
+      if (!list.length) list = await api.findByNumber(parsed, eff);
+    } else {
+      list = await api.findByNumber(parsed, store.getSettings().lang);
     }
-    if (parsed.lang && chosen === 'auto') label += ` (${api.LANGS[parsed.lang]} erkannt)`;
+    if (chosen === 'auto' && parsed.lang) label += ` · ${api.LANGS[parsed.lang]} erkannt`;
+    // Kartenname mit dem gelesenen Text abgleichen (hilft vor allem bei Trainerkarten)
+    if (parsed.cardText) for (const c of list) c.nameMatch = scanner.nameScore(c.name, parsed.cardText);
+    list.sort((a, b) => ((b.hint ? 1 : 0) - (a.hint ? 1 : 0)) || ((b.nameMatch || 0) - (a.nameMatch || 0)) || ((b.exact ? 1 : 0) - (a.exact ? 1 : 0)));
     lastResults = list;
     resultFilter = 'all';
     if (!list.length) {
@@ -230,8 +243,13 @@ async function lookup(parsed, { auto = false } = {}) {
       return 0;
     }
     renderScanResults();
-    scanStatus(list.length === 1 ? `${label}: ${list[0].name}` : `${label}: ${list.length} mögliche Karten – vergleiche die Bilder und tippe auf deine`);
-    if (list.length === 1 || (list[0].hint && !list[1]?.hint)) openDetail(list[0].lang, list[0].id);
+    const [a, b] = list;
+    const sure = list.length === 1
+      || (a.hint && !b.hint)
+      || (a.exact && !b.exact && !b.nameMatch)
+      || ((a.nameMatch || 0) >= 0.5 && (a.nameMatch || 0) > (b.nameMatch || 0));
+    scanStatus(sure ? `${label}: ${a.name}` : `${label}: ${list.length} mögliche Karten – vergleiche die Bilder und tippe auf deine`);
+    if (sure) openDetail(a.lang, a.id);
     return list.length;
   } catch (e) {
     out.innerHTML = '';
@@ -275,6 +293,8 @@ async function scanPhoto(e) {
       const key = cand.parsed.num + '/' + cand.parsed.total;
       if (tried.has(key)) continue;
       tried.add(key);
+      scanStatus('Nummer erkannt – lese Kartentext …');
+      await enrich(cand.parsed, scanner.captureWhole(cand.image));
       if (await lookup(cand.parsed) > 0) return;
     }
     $('#btn-photo-pick').hidden = true;
@@ -332,6 +352,7 @@ $('#pick-img').addEventListener('click', async e => {
         const parsed = scanner.parseCardText(text);
         if (!parsed) continue;
         $('#pick').hidden = true;
+        await enrich(parsed, scanner.captureWhole(pickSrc));
         if (await lookup(parsed) > 0) return;
         $('#pick').hidden = false;
       }

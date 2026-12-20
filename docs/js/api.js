@@ -71,6 +71,16 @@ export function refreshCard(lang, id) {
 export const searchByName = (lang, name) =>
   get(`/${lang}/cards?name=${encodeURIComponent(name)}&pagination:itemsPerPage=80`).then(d => d || []);
 
+// Aufgedruckte Set-Kürzel (PAL, MEW, OBF …) → Set-IDs; nur Kürzel ab 3 Zeichen (die stehen auf neueren Karten)
+let codesPromise = null;
+export function setCodes() {
+  codesPromise ??= fetch(new URL('../data/setcodes.json', import.meta.url))
+    .then(r => r.json())
+    .then(m => Object.fromEntries(Object.entries(m).filter(([k]) => k.length >= 3)))
+    .catch(() => ({}));
+  return codesPromise;
+}
+
 export function imageUrl(base, quality = 'low') {
   return base ? `${base}/${quality}.webp` : null;
 }
@@ -100,11 +110,15 @@ export async function findByNumber(parsed, primary = 'de', onlyLangs = null) {
   const { num, total, prefix = '', hints = [] } = parsed;
   const intlPrimary = INTL_LANGS.includes(primary) ? primary : 'de';
   const langs = onlyLangs || [...new Set([intlPrimary, 'en', ...ASIA_LANGS])];
+  // Hinweise: Set-IDs (asiatisch, z. B. "SV3") oder aufgedruckte Kürzel (z. B. "PAL" → sv02)
+  const codes = await setCodes();
   const hintSet = new Set(hints.map(h => h.toLowerCase()));
+  for (const h of hints) for (const id of codes[h.toUpperCase()] || []) hintSet.add(id.toLowerCase());
   const results = [];
   await Promise.all(langs.map(async lang => {
     const sets = await getSets(lang).catch(() => []);
-    const cands = sets.filter(s => s.cardCount && (s.cardCount.official === total || s.cardCount.total === total));
+    // Sets mit passender Gesamtzahl – oder deren Kürzel erkannt wurde (falls die Gesamtzahl falsch gelesen ist)
+    const cands = sets.filter(s => (s.cardCount && (s.cardCount.official === total || s.cardCount.total === total)) || hintSet.has(s.id.toLowerCase()));
     await Promise.all(cands.map(async s => {
       const set = await getSet(lang, s.id).catch(() => null);
       if (!set || !set.cards) return;
@@ -113,6 +127,7 @@ export async function findByNumber(parsed, primary = 'de', onlyLangs = null) {
           results.push({
             ...c, lang, setName: set.name, setId: set.id, official: set.cardCount?.official,
             release: set.releaseDate, hint: hintSet.has(set.id.toLowerCase()),
+            exact: set.cardCount?.official === total, // aufgedruckte Gesamtzahl passt genau
           });
         }
       }
