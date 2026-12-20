@@ -3,11 +3,14 @@ const BASE = 'https://api.tcgdex.net/v2';
 
 export const LANGS = {
   de: 'Deutsch', en: 'Englisch', fr: 'Französisch', es: 'Spanisch', it: 'Italienisch',
-  pt: 'Portugiesisch', ja: 'Japanisch', ko: 'Koreanisch', 'zh-tw': 'Chinesisch (trad.)',
+  pt: 'Portugiesisch', ja: 'Japanisch', ko: 'Koreanisch', 'zh-tw': 'Chinesisch (traditionell)',
+  'zh-cn': 'Chinesisch (vereinfacht)', th: 'Thailändisch', id: 'Indonesisch',
 };
 // Sprachen, die sich die internationalen Sets (gleiche IDs) teilen
 export const INTL_LANGS = ['de', 'en', 'fr', 'es', 'it', 'pt'];
-export const ASIA_LANGS = ['ja', 'ko', 'zh-tw'];
+// Asiatische Karten haben eigene Sets (IDs wie SV2a, S12a, M1L)
+export const ASIA_LANGS = ['ja', 'zh-tw', 'zh-cn', 'ko', 'th', 'id'];
+export const familyOf = lang => (ASIA_LANGS.includes(lang) ? ASIA_LANGS : INTL_LANGS);
 
 const DAY = 24 * 3600 * 1000;
 const mem = new Map();
@@ -57,32 +60,43 @@ export function imageUrl(base, quality = 'low') {
 }
 
 /**
- * Findet Karten anhand der aufgedruckten Nummer, z. B. 25 von 165.
+ * Findet Karten anhand der aufgedruckten Nummer, z. B. 25 von 165, in allen Sprachen.
  * prefix: optionaler Buchstaben-Präfix (TG, GG, SV, RC …)
- * setCode: optional erkannter Set-Code (z. B. "SV2a" bei japanischen Karten)
+ * hints: Wörter aus dem erkannten Text; passt eines zu einer Set-ID (z. B. "SV2a"), kommt dieses Set nach oben
+ * primary: bevorzugte Sprache (steht in der Liste vorne)
  */
-export async function findByNumber({ num, total, prefix = '', setCode = '' }, langs) {
+export async function findByNumber({ num, total, prefix = '', hints = [] }, primary = 'de') {
+  const intlPrimary = INTL_LANGS.includes(primary) ? primary : 'de';
+  const langs = [...new Set([intlPrimary, 'en', ...ASIA_LANGS])];
+  const hintSet = new Set(hints.map(h => h.toLowerCase()));
   const results = [];
   await Promise.all(langs.map(async lang => {
     const sets = await getSets(lang).catch(() => []);
-    let cands = sets.filter(s => s.cardCount && (s.cardCount.official === total || s.cardCount.total === total));
-    if (setCode) {
-      const exact = sets.filter(s => s.id.toLowerCase() === setCode.toLowerCase());
-      if (exact.length) cands = exact;
-    }
+    const cands = sets.filter(s => s.cardCount && (s.cardCount.official === total || s.cardCount.total === total));
     await Promise.all(cands.map(async s => {
       const set = await getSet(lang, s.id).catch(() => null);
       if (!set || !set.cards) return;
       for (const c of set.cards) {
         if (matchLocalId(c.localId, num, prefix)) {
-          results.push({ ...c, lang, setName: set.name, setId: set.id, official: set.cardCount?.official, release: set.releaseDate });
+          results.push({
+            ...c, lang, setName: set.name, setId: set.id, official: set.cardCount?.official,
+            release: set.releaseDate, hint: hintSet.has(set.id.toLowerCase()),
+          });
         }
       }
     }));
   }));
-  // neueste Sets zuerst
-  results.sort((a, b) => (b.release || '').localeCompare(a.release || ''));
-  return results;
+  // Internationale Sets nur einmal anzeigen (bevorzugte Sprache, sonst Englisch)
+  const intlSeen = new Map();
+  for (const r of results) {
+    if (!INTL_LANGS.includes(r.lang)) continue;
+    const prev = intlSeen.get(r.id);
+    if (!prev || r.lang === intlPrimary) intlSeen.set(r.id, r);
+  }
+  const list = results.filter(r => !INTL_LANGS.includes(r.lang) || intlSeen.get(r.id) === r);
+  const langRank = l => (l === primary ? 0 : INTL_LANGS.includes(l) ? 1 : 2 + ASIA_LANGS.indexOf(l));
+  list.sort((a, b) => (b.hint - a.hint) || (langRank(a.lang) - langRank(b.lang)) || (b.release || '').localeCompare(a.release || ''));
+  return list;
 }
 
 function matchLocalId(localId, num, prefix) {

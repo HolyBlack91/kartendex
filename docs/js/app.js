@@ -1,6 +1,6 @@
-import * as api from './api.js';
-import * as store from './store.js';
-import * as scanner from './scanner.js';
+import * as api from './api.js?v=3';
+import * as store from './store.js?v=3';
+import * as scanner from './scanner.js?v=3';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -8,7 +8,7 @@ const eur = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' 
 const usd = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'USD' });
 const fmtEur = v => (v == null ? '–' : eur.format(v));
 const fmtUsd = v => (v == null ? '–' : usd.format(v));
-const LANG_SHORT = l => l.toUpperCase().replace('ZH-TW', 'ZH');
+const LANG_SHORT = l => l.toUpperCase();
 
 // ---------------- Navigation ----------------
 const TITLES = { scan: 'Scannen', search: 'Suchen', collection: 'Meine Sammlung', settings: 'Optionen' };
@@ -74,19 +74,22 @@ let busy = false;
 let frameNo = 0;
 let last = { key: '', time: 0 };
 
-async function startCam() {
+async function startCam(deviceId) {
   try {
     scanStatus('Kamera wird gestartet …');
-    await scanner.startCamera(video);
+    if (scanner.cameraRunning()) scanner.stopCamera(video);
+    const { caps, settings } = await scanner.startCamera(video, typeof deviceId === 'string' ? deviceId : store.getSettings().camera || '');
     $('#cam-placeholder').hidden = true;
     $('#btn-cam-start').hidden = true;
     $('#btn-cam-stop').hidden = false;
+    setupCamControls(caps, settings);
     scanStatus('Texterkennung wird geladen …');
     await scanner.initOcr(m => {
       if (m.status === 'loading language traineddata' || m.status === 'initializing tesseract')
         scanStatus('Texterkennung wird geladen … ' + Math.round((m.progress || 0) * 100) + ' %');
     });
     scanStatus('Suche nach Kartennummer …');
+    clearTimeout(loopTimer);
     scanLoop();
   } catch (e) {
     scanStatus(e.name === 'NotAllowedError'
@@ -96,25 +99,69 @@ async function startCam() {
   }
 }
 
+async function setupCamControls(caps, settings) {
+  $('#cam-controls').hidden = false;
+  // Zoom
+  const zoom = $('#zoom');
+  if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+    zoom.min = caps.zoom.min;
+    zoom.max = Math.min(caps.zoom.max, 6);
+    zoom.step = caps.zoom.step || 0.1;
+    const saved = Number(store.getSettings().zoom) || settings.zoom || caps.zoom.min;
+    zoom.value = Math.min(Math.max(saved, caps.zoom.min), zoom.max);
+    if (zoom.value != settings.zoom) scanner.setZoom(Number(zoom.value));
+    $('#zoom-wrap').hidden = false;
+  } else {
+    $('#zoom-wrap').hidden = true;
+  }
+  // Objektive (Hauptkamera, Weitwinkel, Tele …)
+  const cams = await scanner.listCameras().catch(() => []);
+  const sel = $('#cam-select');
+  if (cams.length > 1) {
+    const cur = scanner.currentDeviceId();
+    sel.innerHTML = cams.map((c, i) => `<option value="${esc(c.deviceId)}">${esc(c.label || 'Kamera ' + (i + 1))}</option>`).join('');
+    sel.value = cur;
+    sel.hidden = false;
+  } else {
+    sel.hidden = true;
+  }
+}
+
+$('#zoom').addEventListener('input', e => {
+  scanner.setZoom(Number(e.target.value));
+  store.setSettings({ zoom: Number(e.target.value) });
+});
+$('#cam-select').addEventListener('change', e => {
+  store.setSettings({ camera: e.target.value });
+  startCam(e.target.value);
+});
+video.addEventListener('click', async () => {
+  if (await scanner.refocus()) toast('Stelle scharf …');
+});
+
 function stopCam() {
   clearTimeout(loopTimer);
   scanner.stopCamera(video);
   $('#cam-placeholder').hidden = false;
   $('#btn-cam-start').hidden = false;
   $('#btn-cam-stop').hidden = true;
+  $('#cam-controls').hidden = true;
 }
+
+// abwechselnd: gelber Streifen / größerer Bereich, normal / invertiert (helle Schrift)
+const SCAN_MODES = [{ part: 0.17 }, { part: 0.17, invert: true }, { part: 0.3 }, { part: 0.3, invert: true }];
 
 async function scanLoop() {
   if (!scanner.cameraRunning()) return;
   if (!busy && $('#sheet').hidden) {
     busy = true;
     try {
-      const canvas = scanner.captureStrip(video, frame, { invert: frameNo++ % 2 === 1 });
+      const canvas = scanner.captureStrip(video, frame, SCAN_MODES[frameNo++ % SCAN_MODES.length]);
       if (canvas) {
         const text = await scanner.recognize(canvas);
         const parsed = scanner.parseCardText(text);
         if (parsed) {
-          const key = `${parsed.prefix}${parsed.num}/${parsed.total}${parsed.setCode || ''}`;
+          const key = `${parsed.prefix}${parsed.num}/${parsed.total}`;
           if (key !== last.key || Date.now() - last.time > 8000) {
             last = { key, time: Date.now() };
             document.querySelector('.camera').classList.add('found');
@@ -132,81 +179,92 @@ async function scanLoop() {
     }
     busy = false;
   }
-  loopTimer = setTimeout(scanLoop, 350);
+  loopTimer = setTimeout(scanLoop, 250);
 }
 
-function langsFor(parsed) {
-  const s = store.getSettings();
-  const primary = parsed.lang || s.lang;
-  if (api.ASIA_LANGS.includes(primary)) return [primary];
-  const langs = [primary];
-  if (s.asia || parsed.setCode) langs.push('ja');
-  return langs;
+let lastResults = [];
+let resultFilter = 'all';
+
+function renderScanResults() {
+  const counts = {};
+  for (const c of lastResults) counts[c.lang] = (counts[c.lang] || 0) + 1;
+  const langs = Object.keys(counts);
+  if (resultFilter !== 'all' && !counts[resultFilter]) resultFilter = 'all';
+  $('#scan-filter').innerHTML = langs.length > 1
+    ? [`<button class="chip ${resultFilter === 'all' ? 'active' : ''}" data-f="all">Alle (${lastResults.length})</button>`,
+       ...langs.map(l => `<button class="chip ${resultFilter === l ? 'active' : ''}" data-f="${l}" title="${esc(api.LANGS[l])}">${esc(LANG_SHORT(l))} (${counts[l]})</button>`)].join('')
+    : '';
+  $('#scan-filter').querySelectorAll('.chip').forEach(b => b.addEventListener('click', () => { resultFilter = b.dataset.f; renderScanResults(); }));
+  renderCandidates($('#scan-results'), resultFilter === 'all' ? lastResults : lastResults.filter(c => c.lang === resultFilter));
 }
 
 async function lookup(parsed, { auto = false } = {}) {
-  const label = `${parsed.prefix}${String(parsed.num).padStart(3, '0')}/${parsed.prefix}${parsed.total}${parsed.setCode ? ' (' + parsed.setCode + ')' : ''}`;
-  scanStatus(`Erkannt: ${label} – suche Karte …`);
+  const label = `${parsed.prefix}${String(parsed.num).padStart(3, '0')}/${parsed.prefix}${parsed.total}`;
+  scanStatus(`Erkannt: ${label} – suche Karte in allen Sprachen …`);
   const out = $('#scan-results');
+  $('#scan-filter').innerHTML = '';
   out.innerHTML = '<div class="spinner"></div>';
   try {
-    const langs = langsFor(parsed);
-    let list = await api.findByNumber(parsed, langs);
-    // Fallback: Englisch hat die meisten Sets
-    if (!list.length && !langs.includes('en') && !api.ASIA_LANGS.includes(langs[0])) {
-      list = await api.findByNumber(parsed, ['en']);
-    }
+    const primary = parsed.lang || store.getSettings().lang;
+    const list = await api.findByNumber(parsed, primary);
+    lastResults = list;
+    resultFilter = 'all';
     if (!list.length) {
       out.innerHTML = '';
-      scanStatus(`${label}: keine passende Karte gefunden.${auto ? ' Weiter scannen …' : ''}`);
+      scanStatus(`${label}: keine passende Karte gefunden.${auto ? ' Weiter scannen …' : ' Stimmt die Nummer? Sonst probier die Namenssuche.'}`);
       return;
     }
-    renderCandidates(out, list);
-    scanStatus(list.length === 1 ? `${label}: ${list[0].name}` : `${label}: ${list.length} mögliche Karten – tippe auf deine`);
-    if (list.length === 1) openDetail(list[0].lang, list[0].id);
+    renderScanResults();
+    scanStatus(list.length === 1 ? `${label}: ${list[0].name}` : `${label}: ${list.length} mögliche Karten – vergleiche die Bilder und tippe auf deine`);
+    if (list.length === 1 || (list[0].hint && !list[1]?.hint)) openDetail(list[0].lang, list[0].id);
   } catch (e) {
     out.innerHTML = '';
     scanStatus('Suche fehlgeschlagen: ' + e.message + ' (Internet?)');
   }
 }
 
-$('#btn-cam-start').addEventListener('click', startCam);
-$('#cam-placeholder').addEventListener('click', startCam);
+$('#btn-cam-start').addEventListener('click', () => startCam());
+$('#cam-placeholder').addEventListener('click', () => startCam());
 $('#btn-cam-stop').addEventListener('click', () => { stopCam(); scanStatus('Kamera gestoppt'); });
 
 $('#manual-form').addEventListener('submit', e => {
   e.preventDefault();
   const v = $('#manual-input').value.trim();
-  const parsed = scanner.parseCardText(v.toUpperCase().replace(/(\d)\s+(\d)/g, '$1$2'));
-  if (!parsed) { scanStatus('Bitte im Format 025/165 eingeben (Nummer/Gesamtzahl).'); return; }
+  const parsed = scanner.parseCardText(v.replace(/(\d)\s+(\d)/g, '$1$2'));
+  if (!parsed) { scanStatus('Bitte im Format 025/165 eingeben (Nummer/Gesamtzahl), optional mit Set-Code davor, z. B. SV2a 006/165.'); return; }
   last = { key: '', time: 0 };
   lookup(parsed);
 });
 
-$('#file-input').addEventListener('change', async e => {
+async function scanPhoto(e) {
   const file = e.target.files[0];
   e.target.value = '';
   if (!file) return;
+  if (scanner.cameraRunning()) stopCam();
   const img = new Image();
   img.src = URL.createObjectURL(file);
-  await img.decode();
-  scanStatus('Texterkennung läuft …');
   try {
+    await img.decode();
+    scanStatus('Texterkennung wird geladen …');
     await scanner.initOcr();
+    const bands = scanner.imageBands(img);
     let parsed = null;
-    for (const opts of [{ bottomOnly: true }, { bottomOnly: true, invert: true }, { bottomOnly: false }]) {
-      const text = await scanner.recognize(scanner.captureImage(img, opts));
-      parsed = scanner.parseCardText(text);
-      if (parsed) break;
+    for (let i = 0; i < bands.length && !parsed; i++) {
+      scanStatus(`Suche Kartennummer im Foto … ${i + 1}/${bands.length}`);
+      const b = bands[i];
+      const canvas = b.lazy ? b.lazy() : b;
+      parsed = scanner.parseCardText(await scanner.recognize(canvas));
     }
     if (parsed) await lookup(parsed);
-    else scanStatus('Keine Kartennummer im Foto gefunden. Gib sie unten von Hand ein.');
+    else scanStatus('Keine Kartennummer im Foto gefunden. Tipp: Karte formatfüllend und gerade fotografieren – oder Nummer unten eintippen.');
   } catch (err) {
     scanStatus('Fehler: ' + err.message);
   } finally {
     URL.revokeObjectURL(img.src);
   }
-});
+}
+$('#file-input').addEventListener('change', scanPhoto);
+$('#photo-input').addEventListener('change', scanPhoto);
 
 // ---------------- Suche nach Name ----------------
 $('#search-form').addEventListener('submit', async e => {
@@ -214,7 +272,7 @@ $('#search-form').addEventListener('submit', async e => {
   const q = $('#search-input').value.trim();
   if (q.length < 2) return;
   const s = store.getSettings();
-  const langs = /[぀-ヿ一-鿿]/.test(q) ? ['ja', 'zh-tw'] : /[가-힯]/.test(q) ? ['ko'] : [...new Set([s.lang, 'en'])];
+  const langs = /[぀-ヿ]/.test(q) ? ['ja'] : /[一-鿿]/.test(q) ? ['ja', 'zh-tw', 'zh-cn'] : /[가-힯]/.test(q) ? ['ko'] : /[฀-๿]/.test(q) ? ['th'] : [...new Set([s.lang, 'en'])];
   $('#search-status').innerHTML = '<div class="spinner"></div>';
   $('#search-results').innerHTML = '';
   try {
@@ -261,7 +319,7 @@ function renderDetail() {
     ? `✓ In deiner Sammlung: ${total}× (${all.map(e => `${e.count}× ${api.VARIANT_LABELS[e.variant] || e.variant} ${LANG_SHORT(e.lang)}`).join(', ')})`
     : 'Noch nicht in deiner Sammlung';
 
-  const langChips = (api.INTL_LANGS.includes(lang) ? api.INTL_LANGS : [lang])
+  const langChips = api.familyOf(lang)
     .map(l => `<button class="chip ${l === lang ? 'active' : ''}" data-lang="${l}">${esc(LANG_SHORT(l))}</button>`).join('');
 
   const priceRows = variants.map(v => {
@@ -391,8 +449,6 @@ const langSel = $('#set-lang');
 langSel.innerHTML = Object.entries(api.LANGS).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('');
 langSel.value = store.getSettings().lang;
 langSel.addEventListener('change', () => store.setSettings({ lang: langSel.value }));
-$('#set-asia').checked = store.getSettings().asia;
-$('#set-asia').addEventListener('change', e => store.setSettings({ asia: e.target.checked }));
 
 $('#btn-refresh').addEventListener('click', async () => {
   const btn = $('#btn-refresh');

@@ -47,6 +47,10 @@ input[type=text], input[type=search], select { background: var(--panel); border:
 .scan-actions { display: flex; justify-content: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
 .btn.big { padding: 14px 22px; font-size: 1.05rem; flex: 1 1 auto; max-width: 320px; }
 .cam-icon { font-size: 3rem; }
+.cam-controls { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+.cam-controls label { display: flex; align-items: center; gap: 8px; flex: 1 1 200px; }
+.cam-controls input[type=range] { flex: 1; accent-color: var(--accent); }
+.cam-controls select { flex: 1 1 160px; width: auto; }
 .cam-placeholder { cursor: pointer; }
 .manual { display: flex; gap: 8px; margin-bottom: 14px; }
 .manual input { flex: 1; }
