@@ -44,7 +44,10 @@ input[type=text], input[type=search], select { background: var(--panel); border:
 .camera.found .frame { border-color: var(--green); }
 .cam-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 20px; text-align: center; background: rgba(19,20,28,.88); }
 .scan-status { margin: 10px 0; text-align: center; color: var(--muted); min-height: 1.4em; font-size: .9rem; word-break: break-word; }
-.scan-actions { display: flex; justify-content: center; gap: 8px; margin-bottom: 10px; }
+.scan-actions { display: flex; justify-content: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.btn.big { padding: 14px 22px; font-size: 1.05rem; flex: 1 1 auto; max-width: 320px; }
+.cam-icon { font-size: 3rem; }
+.cam-placeholder { cursor: pointer; }
 .manual { display: flex; gap: 8px; margin-bottom: 14px; }
 .manual input { flex: 1; }
 

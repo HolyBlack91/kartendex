@@ -79,6 +79,7 @@ async function startCam() {
     scanStatus('Kamera wird gestartet …');
     await scanner.startCamera(video);
     $('#cam-placeholder').hidden = true;
+    $('#btn-cam-start').hidden = true;
     $('#btn-cam-stop').hidden = false;
     scanStatus('Texterkennung wird geladen …');
     await scanner.initOcr(m => {
@@ -88,7 +89,9 @@ async function startCam() {
     scanStatus('Suche nach Kartennummer …');
     scanLoop();
   } catch (e) {
-    scanStatus('Kamera nicht verfügbar: ' + e.message);
+    scanStatus(e.name === 'NotAllowedError'
+      ? 'Kamera-Zugriff verweigert. Tippe auf das Symbol links neben der Adresse → Berechtigungen → Kamera erlauben, dann neu laden.'
+      : e.name === 'NotFoundError' ? 'Keine Kamera gefunden.' : 'Kamera nicht verfügbar: ' + e.message);
     stopCam();
   }
 }
@@ -97,6 +100,7 @@ function stopCam() {
   clearTimeout(loopTimer);
   scanner.stopCamera(video);
   $('#cam-placeholder').hidden = false;
+  $('#btn-cam-start').hidden = false;
   $('#btn-cam-stop').hidden = true;
 }
 
@@ -167,6 +171,7 @@ async function lookup(parsed, { auto = false } = {}) {
 }
 
 $('#btn-cam-start').addEventListener('click', startCam);
+$('#cam-placeholder').addEventListener('click', startCam);
 $('#btn-cam-stop').addEventListener('click', () => { stopCam(); scanStatus('Kamera gestoppt'); });
 
 $('#manual-form').addEventListener('submit', e => {

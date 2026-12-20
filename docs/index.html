@@ -21,13 +21,14 @@
         <video id="video" playsinline muted></video>
         <div class="frame"><div class="frame-strip"></div></div>
         <div id="cam-placeholder" class="cam-placeholder">
-          <p>Halte die Karte in den Rahmen.<br>Die Nummer unten (z.&nbsp;B. <b>025/165</b>) muss im markierten Streifen liegen.</p>
-          <button id="btn-cam-start" class="btn primary">Kamera starten</button>
+          <div class="cam-icon">📷</div>
+          <p>Tippe auf <b>Kamera starten</b> und halte die Karte in den Rahmen.<br>Die Nummer unten (z.&nbsp;B. <b>025/165</b>) muss im gelben Streifen liegen.</p>
         </div>
       </div>
       <div class="scan-status" id="scan-status">Bereit</div>
       <div class="scan-actions">
-        <button id="btn-cam-stop" class="btn" hidden>Kamera stoppen</button>
+        <button id="btn-cam-start" class="btn primary big">📷 Kamera starten</button>
+        <button id="btn-cam-stop" class="btn big" hidden>⏹ Kamera stoppen</button>
         <label class="btn">
           Foto wählen
           <input id="file-input" type="file" accept="image/*" hidden>
@@ -115,5 +116,12 @@
 
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <script type="module" src="js/app.js"></script>
+  <script>
+    // Hinweis, falls die App im Browser nicht starten konnte
+    setTimeout(function () {
+      if (!window.kartendex) document.getElementById('scan-status').textContent =
+        'Die App konnte nicht vollständig laden. Bitte Seite neu laden; in Brave ggf. Shields für diese Seite deaktivieren.';
+    }, 4000);
+  </script>
 </body>
 </html>
