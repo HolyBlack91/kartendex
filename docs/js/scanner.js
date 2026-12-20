@@ -40,6 +40,14 @@ export function parseCardText(text) {
     if (!(num >= 1) || !(total >= 10) || num > total + 200) continue;
     found.push({ num, total, prefix: m[1] || '' });
   }
+  if (!found.length) {
+    // Schrägstrich oft als 1, 7 oder l gelesen: "0061165" → 006/165
+    const fz = /(?:^|[^0-9])([0-9Oo]{3})\s?[17Il|]\s?([0-9Oo]{3})(?![0-9])/.exec(t);
+    if (fz) {
+      const num = parseInt(fixDigits(fz[1]), 10), total = parseInt(fixDigits(fz[2]), 10);
+      if (num >= 1 && total >= 10 && num <= total + 200) found.push({ num, total, prefix: '', fuzzy: true });
+    }
+  }
   if (!found.length) return null;
   const res = found[0];
   // Mögliche Set-Codes (z. B. "SV2a", "S12a", "M1L", "MEW") als Hinweise sammeln
@@ -150,6 +158,19 @@ export function imageBands(img) {
     bands.push({ lazy: () => prepare(img, 0, sy, w, Math.min(bh, h - sy), false, Math.max(1600, Math.min(w, 3200))) });
   }
   return bands;
+}
+
+/** Bereiche rund um eine angetippte Stelle (Bildkoordinaten), klein und groß, normal und invertiert */
+export function regionsAround(img, x, y) {
+  const W = img.naturalWidth, H = img.naturalHeight;
+  const out = [];
+  for (const f of [0.3, 0.55]) {
+    const w = W * f, h = Math.max(w * 0.22, 40);
+    const sx = Math.max(0, Math.min(W - w, x - w / 2));
+    const sy = Math.max(0, Math.min(H - h, y - h / 2));
+    for (const invert of [false, true]) out.push(() => prepare(img, sx, sy, Math.min(w, W), Math.min(h, H), invert));
+  }
+  return out;
 }
 
 function prepare(src, sx, sy, sw, sh, invert, maxW = 1600) {

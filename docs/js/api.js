@@ -3,11 +3,14 @@ const BASE = 'https://api.tcgdex.net/v2';
 
 export const LANGS = {
   de: 'Deutsch', en: 'Englisch', fr: 'Französisch', es: 'Spanisch', it: 'Italienisch',
-  pt: 'Portugiesisch', ja: 'Japanisch', ko: 'Koreanisch', 'zh-tw': 'Chinesisch (traditionell)',
+  pt: 'Portugiesisch', nl: 'Niederländisch', pl: 'Polnisch', ru: 'Russisch',
+  ja: 'Japanisch', ko: 'Koreanisch', 'zh-tw': 'Chinesisch (traditionell)',
   'zh-cn': 'Chinesisch (vereinfacht)', th: 'Thailändisch', id: 'Indonesisch',
 };
+export const ALL_LANGS = Object.keys(LANGS);
 // Sprachen, die sich die internationalen Sets (gleiche IDs) teilen
-export const INTL_LANGS = ['de', 'en', 'fr', 'es', 'it', 'pt'];
+// (nl, pl, ru gibt es in der Datenbank nur für wenige alte Sets)
+export const INTL_LANGS = ['de', 'en', 'fr', 'es', 'it', 'pt', 'nl', 'pl', 'ru'];
 // Asiatische Karten haben eigene Sets (IDs wie SV2a, S12a, M1L)
 export const ASIA_LANGS = ['ja', 'zh-tw', 'zh-cn', 'ko', 'th', 'id'];
 export const familyOf = lang => (ASIA_LANGS.includes(lang) ? ASIA_LANGS : INTL_LANGS);
@@ -65,9 +68,9 @@ export function imageUrl(base, quality = 'low') {
  * hints: Wörter aus dem erkannten Text; passt eines zu einer Set-ID (z. B. "SV2a"), kommt dieses Set nach oben
  * primary: bevorzugte Sprache (steht in der Liste vorne)
  */
-export async function findByNumber({ num, total, prefix = '', hints = [] }, primary = 'de') {
+export async function findByNumber({ num, total, prefix = '', hints = [] }, primary = 'de', onlyLangs = null) {
   const intlPrimary = INTL_LANGS.includes(primary) ? primary : 'de';
-  const langs = [...new Set([intlPrimary, 'en', ...ASIA_LANGS])];
+  const langs = onlyLangs || [...new Set([intlPrimary, 'en', ...ASIA_LANGS])];
   const hintSet = new Set(hints.map(h => h.toLowerCase()));
   const results = [];
   await Promise.all(langs.map(async lang => {
@@ -93,7 +96,7 @@ export async function findByNumber({ num, total, prefix = '', hints = [] }, prim
     const prev = intlSeen.get(r.id);
     if (!prev || r.lang === intlPrimary) intlSeen.set(r.id, r);
   }
-  const list = results.filter(r => !INTL_LANGS.includes(r.lang) || intlSeen.get(r.id) === r);
+  const list = onlyLangs ? results : results.filter(r => !INTL_LANGS.includes(r.lang) || intlSeen.get(r.id) === r);
   const langRank = l => (l === primary ? 0 : INTL_LANGS.includes(l) ? 1 : 2 + ASIA_LANGS.indexOf(l));
   list.sort((a, b) => (b.hint - a.hint) || (langRank(a.lang) - langRank(b.lang)) || (b.release || '').localeCompare(a.release || ''));
   return list;

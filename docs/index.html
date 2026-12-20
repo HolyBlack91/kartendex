@@ -7,7 +7,7 @@
   <title>Kartendex</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="css/style.css?v=3">
+  <link rel="stylesheet" href="css/style.css?v=4">
 </head>
 <body>
   <header class="topbar">
@@ -117,10 +117,18 @@
     </div>
   </div>
 
+  <!-- Foto: Nummer antippen -->
+  <div id="pick" class="pick" hidden>
+    <p><b>Tippe genau auf die Kartennummer</b> (z.&nbsp;B. 025/165). Zum Vergrößern mit zwei Fingern zoomen.</p>
+    <div class="pick-scroll"><img id="pick-img" alt=""></div>
+    <p id="pick-status" class="muted small"></p>
+    <button id="pick-cancel" class="btn">Abbrechen</button>
+  </div>
+
   <div id="toast" class="toast" hidden></div>
 
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
-  <script type="module" src="js/app.js?v=3"></script>
+  <script type="module" src="js/app.js?v=4"></script>
   <script>
     // Hinweis, falls die App im Browser nicht starten konnte
     setTimeout(function () {

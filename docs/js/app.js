@@ -1,6 +1,6 @@
-import * as api from './api.js?v=3';
-import * as store from './store.js?v=3';
-import * as scanner from './scanner.js?v=3';
+import * as api from './api.js?v=4';
+import * as store from './store.js?v=4';
+import * as scanner from './scanner.js?v=4';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -212,14 +212,16 @@ async function lookup(parsed, { auto = false } = {}) {
     if (!list.length) {
       out.innerHTML = '';
       scanStatus(`${label}: keine passende Karte gefunden.${auto ? ' Weiter scannen …' : ' Stimmt die Nummer? Sonst probier die Namenssuche.'}`);
-      return;
+      return 0;
     }
     renderScanResults();
     scanStatus(list.length === 1 ? `${label}: ${list[0].name}` : `${label}: ${list.length} mögliche Karten – vergleiche die Bilder und tippe auf deine`);
     if (list.length === 1 || (list[0].hint && !list[1]?.hint)) openDetail(list[0].lang, list[0].id);
+    return list.length;
   } catch (e) {
     out.innerHTML = '';
     scanStatus('Suche fehlgeschlagen: ' + e.message + ' (Internet?)');
+    return -1;
   }
 }
 
@@ -241,30 +243,71 @@ async function scanPhoto(e) {
   e.target.value = '';
   if (!file) return;
   if (scanner.cameraRunning()) stopCam();
+  if (pickImg) URL.revokeObjectURL(pickImg.src);
   const img = new Image();
   img.src = URL.createObjectURL(file);
+  pickImg = img;
   try {
     await img.decode();
     scanStatus('Texterkennung wird geladen …');
     await scanner.initOcr();
     const bands = scanner.imageBands(img);
-    let parsed = null;
-    for (let i = 0; i < bands.length && !parsed; i++) {
+    const tried = new Set();
+    for (let i = 0; i < bands.length; i++) {
       scanStatus(`Suche Kartennummer im Foto … ${i + 1}/${bands.length}`);
       const b = bands[i];
-      const canvas = b.lazy ? b.lazy() : b;
-      parsed = scanner.parseCardText(await scanner.recognize(canvas));
+      const parsed = scanner.parseCardText(await scanner.recognize(b.lazy ? b.lazy() : b));
+      if (!parsed) continue;
+      const key = parsed.num + '/' + parsed.total;
+      if (tried.has(key)) continue;
+      tried.add(key);
+      if (await lookup(parsed) > 0) return;
     }
-    if (parsed) await lookup(parsed);
-    else scanStatus('Keine Kartennummer im Foto gefunden. Tipp: Karte formatfüllend und gerade fotografieren – oder Nummer unten eintippen.');
+    openPick('Automatisch keine Kartennummer gefunden.');
   } catch (err) {
     scanStatus('Fehler: ' + err.message);
-  } finally {
-    URL.revokeObjectURL(img.src);
   }
 }
 $('#file-input').addEventListener('change', scanPhoto);
 $('#photo-input').addEventListener('change', scanPhoto);
+
+// Foto: Nummer antippen
+let pickImg = null;
+let pickBusy = false;
+function openPick(msg) {
+  $('#pick-img').src = pickImg.src;
+  $('#pick-status').textContent = msg || '';
+  $('#pick').hidden = false;
+  scanStatus('Tippe im Foto auf die Kartennummer.');
+}
+$('#pick-cancel').addEventListener('click', () => { $('#pick').hidden = true; scanStatus('Abgebrochen – du kannst die Nummer auch unten eintippen.'); });
+$('#pick-img').addEventListener('click', async e => {
+  if (pickBusy || !pickImg) return;
+  const r = e.target.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width * pickImg.naturalWidth;
+  const y = (e.clientY - r.top) / r.height * pickImg.naturalHeight;
+  pickBusy = true;
+  $('#pick-status').textContent = 'Lese Nummer …';
+  try {
+    let seen = '';
+    for (const make of scanner.regionsAround(pickImg, x, y)) {
+      const text = await scanner.recognize(make());
+      seen = seen || text.replace(/\s+/g, ' ').trim();
+      const parsed = scanner.parseCardText(text);
+      if (!parsed) continue;
+      $('#pick').hidden = true;
+      if (await lookup(parsed) > 0) return;
+      $('#pick').hidden = false;
+    }
+    $('#pick-status').textContent = seen
+      ? `Gelesen: „${seen.slice(0, 50)}“ – keine passende Nummer. Tippe nochmal genau auf die Nummer oder gib sie von Hand ein.`
+      : 'Dort nichts lesbar. Tippe nochmal genau auf die Nummer.';
+  } catch (err) {
+    $('#pick-status').textContent = 'Fehler: ' + err.message;
+  } finally {
+    pickBusy = false;
+  }
+});
 
 // ---------------- Suche nach Name ----------------
 $('#search-form').addEventListener('submit', async e => {
@@ -319,8 +362,8 @@ function renderDetail() {
     ? `✓ In deiner Sammlung: ${total}× (${all.map(e => `${e.count}× ${api.VARIANT_LABELS[e.variant] || e.variant} ${LANG_SHORT(e.lang)}`).join(', ')})`
     : 'Noch nicht in deiner Sammlung';
 
-  const langChips = api.familyOf(lang)
-    .map(l => `<button class="chip ${l === lang ? 'active' : ''}" data-lang="${l}">${esc(LANG_SHORT(l))}</button>`).join('');
+  const langChips = api.ALL_LANGS
+    .map(l => `<button class="chip ${l === lang ? 'active' : ''}" data-lang="${l}" title="${esc(api.LANGS[l])}">${esc(LANG_SHORT(l))}</button>`).join('');
 
   const priceRows = variants.map(v => {
     const holo = v === 'reverse';
@@ -360,6 +403,7 @@ function renderDetail() {
 
     <h3 class="section-title">Kartensprache</h3>
     <div class="langs">${langChips}</div>
+    <p class="muted small" id="lang-note">Tippe auf die Sprache deiner Karte. Ausgegraut = in der Datenbank nicht vorhanden.</p>
 
     <h3 class="section-title">Meine Exemplare (${esc(LANG_SHORT(lang))})</h3>
     ${variants.map(v => `
@@ -398,9 +442,42 @@ function renderDetail() {
     toast(d > 0 ? `${card.name} (${api.VARIANT_LABELS[v]}) hinzugefügt – jetzt ${n}×` : `Entfernt – noch ${n}×`);
     renderDetail();
   }));
-  $('#sheet-content').querySelectorAll('.chip[data-lang]').forEach(b => b.addEventListener('click', () => {
-    if (b.dataset.lang !== lang) openDetail(b.dataset.lang, card.id);
-  }));
+  const family = api.familyOf(lang);
+  const shown = current;
+  $('#sheet-content').querySelectorAll('.chip[data-lang]').forEach(b => {
+    const l = b.dataset.lang;
+    b.addEventListener('click', () => { if (l !== lang) switchLanguage(card, l); });
+    // gleiche Set-Familie: gleiche ID → prüfen, ob es die Karte in der Sprache gibt
+    if (l !== lang && family.includes(l)) {
+      api.getCard(l, card.id).then(c => { if (!c && current === shown) b.disabled = true; }).catch(() => {});
+    }
+  });
+}
+
+/** Wechselt die Kartensprache; über Set-Familien hinweg (z. B. DE → JA) per Nummer */
+async function switchLanguage(card, lang) {
+  if (api.familyOf(lang).includes(current.lang)) return openDetail(lang, card.id);
+  const m = String(card.localId).toUpperCase().match(/^([A-Z]*)0*(\d+)/);
+  const total = card.set?.cardCount?.official;
+  if (!m || !total) { toast('Für diese Karte ist kein Sprachwechsel möglich.'); return; }
+  $('#lang-note').textContent = `Suche Version auf ${api.LANGS[lang]} …`;
+  try {
+    const list = await api.findByNumber({ num: Number(m[2]), total, prefix: m[1] }, lang, [lang]);
+    // gleicher Name im Englischen/Japanischen hilft nicht – darum bei mehreren Treffern auswählen lassen
+    if (list.length === 1) return openDetail(lang, list[0].id);
+    if (!list.length) {
+      $('#lang-note').textContent = `Keine Karte auf ${api.LANGS[lang]} mit der Nummer ${card.localId}/${total} gefunden. Asiatische Sets sind oft anders nummeriert – probier die Namenssuche oder tippe die Nummer deiner Karte ein.`;
+      return;
+    }
+    closeSheet();
+    showView('scan');
+    lastResults = list;
+    resultFilter = 'all';
+    renderScanResults();
+    scanStatus(`${list.length} Karten auf ${api.LANGS[lang]} mit Nummer ${card.localId}/${total} – tippe auf deine`);
+  } catch (e) {
+    $('#lang-note').textContent = 'Fehler: ' + e.message;
+  }
 }
 
 // ---------------- Sammlung ----------------
