@@ -55,6 +55,7 @@ export function parseCardText(text) {
   // Sprachkürzel auf neueren Karten: "MEW DE 025/165"
   const lang = t.match(/\b(DE|EN|FR|IT|ES|PT)\s+[0-9OoIl]{1,3}\s*\//);
   if (lang) res.lang = lang[1].toLowerCase();
+  else res.lang = detectLang(t) || undefined;
   return res;
 }
 
@@ -146,23 +147,107 @@ export function captureStrip(video, frameEl, { invert = false, part = 0.17 } = {
   return prepare(video, sx, sy, ex - sx, ey - sy, invert);
 }
 
-/** Für Fotos: Bild in überlappende waagrechte Streifen teilen (Nummer kann überall liegen) */
-export function imageBands(img) {
-  const w = img.naturalWidth, h = img.naturalHeight;
-  const bands = [];
-  // erst grob das ganze Bild, dann Streifen von unten nach oben
-  bands.push(prepare(img, 0, 0, w, h, false, 2000));
-  const bh = h * 0.22, step = h * 0.11;
-  for (let y = h - bh; y > -step; y -= step) {
-    const sy = Math.max(0, y);
-    bands.push({ lazy: () => prepare(img, 0, sy, w, Math.min(bh, h - sy), false, Math.max(1600, Math.min(w, 3200))) });
+const dims = s => [s.naturalWidth || s.videoWidth || s.width, s.naturalHeight || s.videoHeight || s.height];
+
+/** Bild um 0/90/180/270 Grad drehen (gibt ein Canvas zurück) */
+export function rotate(src, deg) {
+  const [w, h] = dims(src);
+  const c = document.createElement('canvas');
+  const side = deg % 180 !== 0;
+  c.width = side ? h : w;
+  c.height = side ? w : h;
+  const ctx = c.getContext('2d');
+  ctx.translate(c.width / 2, c.height / 2);
+  ctx.rotate((deg * Math.PI) / 180);
+  ctx.drawImage(src, -w / 2, -h / 2);
+  return c;
+}
+
+async function recognizeConf(canvas) {
+  const w = await initOcr();
+  const { data } = await w.recognize(canvas);
+  return { text: data.text || '', conf: data.confidence || 0 };
+}
+
+/**
+ * Durchsucht ein Foto nach Kartennummern – auch wenn das Foto gedreht ist.
+ * Liefert nacheinander Kandidaten { parsed, text, image } (image = richtig gedrehtes Bild).
+ */
+export async function* photoCandidates(img, onProgress = () => {}, shouldStop = () => false) {
+  const [w0, h0] = dims(img);
+  // große Fotos verkleinern (schneller, Text bleibt lesbar)
+  const scale = Math.min(1, 3200 / Math.max(w0, h0));
+  let base = img;
+  if (scale < 1) {
+    base = document.createElement('canvas');
+    base.width = Math.round(w0 * scale);
+    base.height = Math.round(h0 * scale);
+    base.getContext('2d').drawImage(img, 0, 0, base.width, base.height);
   }
-  return bands;
+  // Karten sind hochkant: ist das Foto quer, liegt die Karte um 90° gedreht
+  const [bw, bh0] = dims(base);
+  const rots = bw > bh0 * 1.1 ? [90, 270] : bh0 > bw * 1.1 ? [0, 180] : [0, 90, 270, 180];
+  // 1) ganzes Bild je Drehung lesen, nach Lesbarkeit sortieren
+  const tries = [];
+  for (let i = 0; i < rots.length; i++) {
+    if (shouldStop()) break;
+    onProgress(`Prüfe Ausrichtung ${i + 1}/${rots.length} …`);
+    const image = rots[i] ? rotate(base, rots[i]) : base;
+    const [w, h] = dims(image);
+    const r = await recognizeConf(prepare(image, 0, 0, w, h, false, 2000));
+    tries.push({ conf: r.conf, image, text: r.text });
+    const parsed = parseCardText(r.text);
+    if (parsed) yield { parsed, text: r.text, image };
+  }
+  tries.sort((a, b) => b.conf - a.conf);
+  // 2) Foto in kleine Kacheln teilen (Nummer wird dadurch stärker vergrößert) –
+  //    von unten nach oben, Ausrichtungen abwechselnd, invertiert erst ganz am Ende
+  const jobs = [];
+  for (const invert of [false, true]) {
+    // die Nummer steht unten auf der Karte → nur die untere Bildhälfte genauer lesen (invertiert nur das untere Drittel)
+    const rows = (invert ? tries.slice(0, 1) : tries).map(t => {
+      const [w, h] = dims(t.image);
+      const bh = h * 0.16, step = h * 0.08, tw = w * 0.5, tstep = w * 0.25;
+      const stopY = h * (invert ? 0.65 : 0.4);
+      const list = [];
+      for (let y = h - bh; y >= stopY - step; y -= step) {
+        const sy = Math.max(0, y);
+        const row = [];
+        for (let x = 0; x + tw <= w + 1; x += tstep) row.push({ t, sx: x, sy, w: tw, h: Math.min(bh, h - sy), invert });
+        list.push(row);
+      }
+      return list;
+    });
+    const maxRows = Math.max(...rows.map(r => r.length));
+    for (let i = 0; i < maxRows; i++) for (const r of rows) if (r[i]) jobs.push(...r[i]);
+  }
+  for (let n = 0; n < jobs.length && !shouldStop(); n++) {
+    const j = jobs[n];
+    onProgress(`Lese Foto genauer … ${n + 1}/${jobs.length}`);
+    const text = (await recognizeConf(prepare(j.t.image, j.sx, j.sy, j.w, j.h, j.invert, 3200))).text;
+    const parsed = parseCardText(text);
+    if (!parsed) continue;
+    // Gegenprobe in anderen Vergrößerungen (z. B. 058 nicht als 055 lesen)
+    const votes = [parsed];
+    for (const tw of [1400, 2600]) {
+      const p = parseCardText((await recognizeConf(prepare(j.t.image, j.sx, j.sy, j.w, j.h, j.invert, tw, tw))).text);
+      if (p) votes.push(p);
+    }
+    const count = {};
+    for (const v of votes) count[v.num + '/' + v.total] = (count[v.num + '/' + v.total] || 0) + 1;
+    const bestKey = Object.keys(count).sort((a, b) => count[b] - count[a])[0];
+    const chosen = votes.find(v => v.num + '/' + v.total === bestKey);
+    chosen.hints = [...new Set(votes.flatMap(v => v.hints || []))];
+    chosen.lang = votes.map(v => v.lang).find(Boolean);
+    yield { parsed: chosen, text, image: j.t.image };
+  }
+  const fin = tries[0] || { text: '', image: base };
+  yield { parsed: null, text: fin.text || '', image: fin.image };
 }
 
 /** Bereiche rund um eine angetippte Stelle (Bildkoordinaten), klein und groß, normal und invertiert */
 export function regionsAround(img, x, y) {
-  const W = img.naturalWidth, H = img.naturalHeight;
+  const [W, H] = dims(img);
   const out = [];
   for (const f of [0.3, 0.55]) {
     const w = W * f, h = Math.max(w * 0.22, 40);
@@ -173,8 +258,28 @@ export function regionsAround(img, x, y) {
   return out;
 }
 
-function prepare(src, sx, sy, sw, sh, invert, maxW = 1600) {
-  const targetW = Math.min(maxW, Math.max(900, sw * 2));
+// ---------- Sprache am Text erkennen ----------
+// Die Zeile "Schwäche / Resistenz / Rückzug" steht direkt über der Nummer
+const LANG_WORDS = {
+  en: [/weakn/i, /retreat/i, /resistance/i, /\bdamage/i],
+  de: [/schw.{0,2}che/i, /r.{0,2}ckzug/i, /resistenz(?!a)/i, /\bschaden/i],
+  fr: [/faiblesse/i, /retraite/i, /d.?g.?ts\b/i],
+  es: [/debilidad/i, /retirada/i, /resistencia/i, /\bda.?o\b/i],
+  it: [/debolezza/i, /ritirata/i, /resistenza/i, /\bdanni\b/i],
+  pt: [/fraqueza/i, /recuo/i, /resist.?ncia/i],
+};
+export function detectLang(text) {
+  let best = null, bestScore = 0;
+  for (const [lang, res] of Object.entries(LANG_WORDS)) {
+    const score = res.reduce((s, re) => s + (re.test(text) ? 1 : 0), 0);
+    if (score > bestScore) { best = lang; bestScore = score; }
+  }
+  return best;
+}
+
+
+function prepare(src, sx, sy, sw, sh, invert, maxW = 1600, fixedW = 0) {
+  const targetW = fixedW || Math.min(maxW, Math.max(900, sw * 2));
   const k = targetW / sw;
   const c = document.createElement('canvas');
   c.width = Math.round(sw * k);

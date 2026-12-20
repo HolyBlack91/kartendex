@@ -51,6 +51,19 @@ async function get(path, cacheMs = 0) {
 export const getSets = lang => get(`/${lang}/sets`, DAY).then(d => d || []);
 export const getSet = (lang, id) => get(`/${lang}/sets/${encodeURIComponent(id)}`, 7 * DAY);
 export const getCard = (lang, id) => get(`/${lang}/cards/${encodeURIComponent(id)}`);
+
+/** Karte laden; fehlt sie in der Sprache (z. B. Koreanisch), Daten der verwandten Sprache nehmen */
+export async function getCardWithFallback(lang, id) {
+  const card = await getCard(lang, id);
+  if (card) return { card, dataLang: lang };
+  const others = ASIA_LANGS.includes(lang) ? ASIA_LANGS : ['en', ...INTL_LANGS];
+  for (const l of others) {
+    if (l === lang) continue;
+    const c = await getCard(l, id).catch(() => null);
+    if (c) return { card: c, dataLang: l };
+  }
+  return { card: null, dataLang: lang };
+}
 export function refreshCard(lang, id) {
   mem.delete(`/${lang}/cards/${encodeURIComponent(id)}`);
   return getCard(lang, id);
@@ -68,7 +81,23 @@ export function imageUrl(base, quality = 'low') {
  * hints: Wörter aus dem erkannten Text; passt eines zu einer Set-ID (z. B. "SV2a"), kommt dieses Set nach oben
  * primary: bevorzugte Sprache (steht in der Liste vorne)
  */
-export async function findByNumber({ num, total, prefix = '', hints = [] }, primary = 'de', onlyLangs = null) {
+export async function findByNumber(parsed, primary = 'de', onlyLangs = null) {
+  // Asiatische Sprache gewählt: in allen asiatischen Daten suchen (gleiche Set-IDs),
+  // aber nur Sets, die es in dieser Sprache gibt – z. B. Koreanisch hat Sets, aber kaum Kartendaten
+  if (onlyLangs?.length === 1 && ASIA_LANGS.includes(onlyLangs[0])) {
+    const L = onlyLangs[0];
+    const own = new Set((await getSets(L).catch(() => [])).map(s => s.id));
+    const order = [L, ...ASIA_LANGS.filter(l => l !== L)];
+    const all = await findByNumber(parsed, L, order);
+    const byId = new Map();
+    for (const r of all) {
+      if (!own.has(r.setId)) continue;
+      const prev = byId.get(r.id);
+      if (!prev || order.indexOf(r.lang) < order.indexOf(prev.dataLang)) byId.set(r.id, { ...r, lang: L, dataLang: r.lang });
+    }
+    return [...byId.values()].sort((a, b) => (b.hint - a.hint) || (b.release || '').localeCompare(a.release || ''));
+  }
+  const { num, total, prefix = '', hints = [] } = parsed;
   const intlPrimary = INTL_LANGS.includes(primary) ? primary : 'de';
   const langs = onlyLangs || [...new Set([intlPrimary, 'en', ...ASIA_LANGS])];
   const hintSet = new Set(hints.map(h => h.toLowerCase()));

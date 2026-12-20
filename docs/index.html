@@ -7,7 +7,7 @@
   <title>Kartendex</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="css/style.css?v=4">
+  <link rel="stylesheet" href="css/style.css?v=7">
 </head>
 <body>
   <header class="topbar">
@@ -31,6 +31,7 @@
         <select id="cam-select" hidden></select>
       </div>
       <div class="scan-status" id="scan-status">Bereit</div>
+      <div class="scan-actions"><button id="btn-photo-pick" class="btn small" hidden>✋ Nicht warten – selbst auf die Nummer tippen</button></div>
       <div class="scan-actions">
         <button id="btn-cam-start" class="btn primary big">📷 Kamera starten</button>
         <button id="btn-cam-stop" class="btn big" hidden>⏹ Kamera stoppen</button>
@@ -39,6 +40,9 @@
         <label class="btn">📸 Foto aufnehmen<input id="photo-input" type="file" accept="image/*" capture="environment" hidden></label>
         <label class="btn">🖼️ Aus Galerie<input id="file-input" type="file" accept="image/*" hidden></label>
       </div>
+      <label class="scan-lang">Sprache meiner Karten:
+        <select id="scan-lang"></select>
+      </label>
       <form id="manual-form" class="manual">
         <input id="manual-input" type="text" inputmode="text" placeholder="Nummer eingeben, z. B. 025/165" autocomplete="off">
         <button class="btn primary" type="submit">Suchen</button>
@@ -122,13 +126,16 @@
     <p><b>Tippe genau auf die Kartennummer</b> (z.&nbsp;B. 025/165). Zum Vergrößern mit zwei Fingern zoomen.</p>
     <div class="pick-scroll"><img id="pick-img" alt=""></div>
     <p id="pick-status" class="muted small"></p>
-    <button id="pick-cancel" class="btn">Abbrechen</button>
+    <div class="row">
+      <button id="pick-rotate" class="btn">⟳ Foto drehen</button>
+      <button id="pick-cancel" class="btn">Abbrechen</button>
+    </div>
   </div>
 
   <div id="toast" class="toast" hidden></div>
 
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
-  <script type="module" src="js/app.js?v=4"></script>
+  <script type="module" src="js/app.js?v=7"></script>
   <script>
     // Hinweis, falls die App im Browser nicht starten konnte
     setTimeout(function () {

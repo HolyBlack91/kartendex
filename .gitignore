@@ -1,3 +1,4 @@
 .claude/
 node_modules/
 android/app/build/
+docs/_test/
