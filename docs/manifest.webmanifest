@@ -1,0 +1,13 @@
+{
+  "name": "Kartendex",
+  "short_name": "Kartendex",
+  "description": "Pokémon-Karten scannen, Wert sehen und Sammlung verwalten",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#13141c",
+  "theme_color": "#1b1d29",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
