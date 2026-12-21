@@ -70,7 +70,7 @@ let stream = null;
 
 export async function startCamera(video, deviceId = '') {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error('Kamera wird von diesem Browser nicht unterstützt');
-  const base = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+  const base = { width: { ideal: 2560 }, height: { ideal: 1440 } };
   const constraints = deviceId
     ? { ...base, deviceId: { exact: deviceId } }
     : { ...base, facingMode: { ideal: 'environment' } };
@@ -150,19 +150,20 @@ export function captureStrip(video, frameEl, { invert = false, part = 0.17 } = {
   const ex = Math.min(vw, toVx(fr.right + pad));
   const sy = Math.max(0, toVy(fr.bottom - fr.height * part));
   const ey = Math.min(vh, toVy(fr.bottom + pad));
-  return prepare(video, sx, sy, ex - sx, ey - sy, invert);
+  return prepare(video, sx, sy, ex - sx, ey - sy, invert, 1600, 0, (ex - sx) / 900);
 }
 
 const dims = s => [s.naturalWidth || s.videoWidth || s.width, s.naturalHeight || s.videoHeight || s.height];
 
 /** Bild um 0/90/180/270 Grad drehen (gibt ein Canvas zurück) */
-export function rotate(src, deg) {
+export function rotate(src, deg, fill = '') {
   const [w, h] = dims(src);
   const c = document.createElement('canvas');
-  const side = deg % 180 !== 0;
+  const side = Math.abs(deg) % 180 === 90;
   c.width = side ? h : w;
   c.height = side ? w : h;
   const ctx = c.getContext('2d');
+  if (fill) { ctx.fillStyle = fill; ctx.fillRect(0, 0, c.width, c.height); }
   ctx.translate(c.width / 2, c.height / 2);
   ctx.rotate((deg * Math.PI) / 180);
   ctx.drawImage(src, -w / 2, -h / 2);
@@ -206,7 +207,7 @@ export async function* photoCandidates(img, onProgress = () => {}, shouldStop = 
     onProgress(`Prüfe Ausrichtung ${i + 1}/${rots.length} …`);
     const image = rots[i] ? rotate(base, rots[i]) : base;
     const [w, h] = dims(image);
-    const r = await recognizeConf(prepare(image, 0, 0, w, h, false, 2000));
+    const r = await recognizeConf(prepare(image, 0, 0, w, h, false, 2000, 0, w / 900));
     tries.push({ conf: r.conf, image, text: r.text });
     const parsed = parseCardText(r.text);
     if (parsed) yield { parsed, text: r.text, image };
@@ -235,7 +236,7 @@ export async function* photoCandidates(img, onProgress = () => {}, shouldStop = 
   for (let n = 0; n < jobs.length && !shouldStop(); n++) {
     const j = jobs[n];
     onProgress(`Lese Foto genauer … ${n + 1}/${jobs.length}`);
-    const text = (await recognizeConf(prepare(j.t.image, j.sx, j.sy, j.w, j.h, j.invert, 3200))).text;
+    const text = (await recognizeConf(prepare(j.t.image, j.sx, j.sy, j.w, j.h, j.invert, 1400, 0, j.w / 450))).text;
     const parsed = parseCardText(text);
     if (!parsed) continue;
     // Gegenprobe in anderen Vergrößerungen (z. B. 058 nicht als 055 lesen)
@@ -318,42 +319,6 @@ export function detectLatinLang(text) {
 }
 
 let textWorker = null;
-let asiaWorker = null;
-const ZH_SIMP = '这们个对时将为从还进务发张伤击让选弃宝梦场战斗换给该无数让当说过点'; // nur vereinfacht
-const ZH_TRAD = '這們個對時將為從還進務發張傷擊讓選棄寶夢場戰鬥換給該無數讓當說過點'; // nur traditionell
-
-/**
- * Liest einen größeren Kartenausschnitt und bestimmt die Sprache.
- * Erst europäisch (schnell), sonst asiatische Schriften (lädt beim ersten Mal ~10 MB Sprachdaten).
- */
-export async function detectCardLanguage(canvas, onProgress = () => {}, allowAsia = true) {
-  // eslint-disable-next-line no-undef
-  textWorker ??= Tesseract.createWorker('eng');
-  const tw = await textWorker;
-  const latinText = (await tw.recognize(canvas)).data.text || '';
-  const latin = detectLatinLang(latinText);
-  if (latin.lang || !allowAsia) return { lang: latin.lang, text: latinText };
-  // kaum europäischer Text erkannt → Schrift bestimmen (Tesseract-Schrifterkennung, schnell)
-  onProgress('Erkenne Schrift …');
-  const o = await osd(canvas).catch(() => null);
-  const script = o?.script || '';
-  let lang = null;
-  if (/korean|hangul/i.test(script)) lang = 'ko';
-  else if (/japanese|katakana|hiragana/i.test(script)) lang = 'ja';
-  else if (/thai/i.test(script)) lang = 'th';
-  else if (/han/i.test(script)) {
-    // Chinesisch: traditionell oder vereinfacht? Zeichen zählen
-    onProgress('Unterscheide traditionelles/vereinfachtes Chinesisch …');
-    // eslint-disable-next-line no-undef
-    asiaWorker ??= Tesseract.createWorker(['chi_tra', 'chi_sim']);
-    const t = ((await (await asiaWorker).recognize(canvas)).data.text) || '';
-    const s = [...t].filter(c => ZH_SIMP.includes(c)).length;
-    const tr = [...t].filter(c => ZH_TRAD.includes(c)).length;
-    lang = s > tr ? 'zh-cn' : 'zh-tw';
-  }
-  return { lang, text: latinText };
-}
-
 // Schrift- und Ausrichtungserkennung (OSD)
 let osdWorker = null;
 export async function osd(canvas) {
@@ -363,56 +328,24 @@ export async function osd(canvas) {
   return { script: d.script, conf: d.script_confidence, deg: d.orientation_degrees, degConf: d.orientation_confidence };
 }
 
-/** Ganzer Kartenrahmen aus dem Videobild (für Sprach- und Namenserkennung) */
-export function captureCard(video, frameEl) {
-  const vw = video.videoWidth, vh = video.videoHeight;
-  if (!vw || !vh) return null;
-  const vr = video.getBoundingClientRect();
-  const fr = frameEl.getBoundingClientRect();
-  const scale = Math.max(vr.width / vw, vr.height / vh);
-  const offX = (vr.width - vw * scale) / 2;
-  const offY = (vr.height - vh * scale) / 2;
-  const sx = Math.max(0, (fr.left - vr.left - offX) / scale);
-  const sy = Math.max(0, (fr.top - vr.top - offY) / scale);
-  const sw = Math.min(vw - sx, fr.width / scale);
-  const sh = Math.min(vh - sy, fr.height / scale);
-  return prepare(video, sx, sy, sw, sh, false, 1400);
-}
-
 /** Ganzes (richtig gedrehtes) Foto verkleinert für die Spracherkennung */
 export function captureWhole(img) {
   const [w, h] = dims(img);
-  return prepare(img, 0, 0, w, h, false, 1600, Math.min(1600, w));
+  return prepare(img, 0, 0, w, h, false, 1600, Math.min(1600, w), w / 1100);
 }
 
-/** Wie gut passt ein Kartenname zum gelesenen Text? (0 = gar nicht) */
-export function nameScore(name, text) {
-  const norm = s => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9 ]/g, ' ');
-  const tw = norm(text).split(/\s+/).filter(w => w.length >= 3);
-  const nw = norm(name).split(/\s+/).filter(w => w.length >= 3);
-  if (!nw.length || !tw.length) return 0;
-  let hit = 0;
-  for (const n of nw) if (tw.some(w => w === n || (n.length >= 5 && lev(w, n) <= 1) || (n.length >= 8 && lev(w, n) <= 2))) hit++;
-  return hit / nw.length;
-}
-function lev(a, b) {
-  if (Math.abs(a.length - b.length) > 2) return 9;
-  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
-  for (let j = 1; j <= b.length; j++) d[0][j] = j;
-  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
-    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-  return d[a.length][b.length];
-}
-
-
-function prepare(src, sx, sy, sw, sh, invert, maxW = 1600, fixedW = 0) {
+/** Graustufen + Kontrast. blur (in Quellpixeln) glättet das Druckraster, das sonst als Zeichen gelesen wird */
+function prepare(src, sx, sy, sw, sh, invert, maxW = 1600, fixedW = 0, blur = 0) {
   const targetW = fixedW || Math.min(maxW, Math.max(900, sw * 2));
   const k = targetW / sw;
   const c = document.createElement('canvas');
   c.width = Math.round(sw * k);
   c.height = Math.round(sh * k);
   const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
+  if (blur * k >= 0.3) ctx.filter = `blur(${blur * k}px)`;
   ctx.drawImage(src, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  ctx.filter = 'none';
   // Graustufen + Kontrast strecken
   const img = ctx.getImageData(0, 0, c.width, c.height);
   const d = img.data;
@@ -431,4 +364,149 @@ function prepare(src, sx, sy, sw, sh, invert, maxW = 1600, fixedW = 0) {
   }
   ctx.putImageData(img, 0, 0);
   return c;
+}
+
+// ---------- Gezielt die Nummernecke lesen ----------
+/** Alle denkbaren Lesarten "Nummer/Gesamtzahl" – auch wenn Zeichen fehlen oder verschmolzen sind.
+ *  Darf großzügig sein: jede Lesart wird danach am Kartenbild überprüft. */
+export function looseReadings(text) {
+  const t = text.replace(/[⁄∕\\]/g, '/');
+  const fix = s => s.replace(/[OoDQ]/g, '0').replace(/[Il|]/g, '1').replace(/[Ss]/g, '5').replace(/B/g, '8').replace(/Z/g, '2');
+  const out = [];
+  const add = (a, b, prefix = '') => {
+    const num = parseInt(a, 10), total = parseInt(b, 10);
+    if (!(num >= 1) || !(total >= 10) || num > total + 200) return;
+    if (!out.some(o => o.num === num && o.total === total && o.prefix === prefix)) out.push({ num, total, prefix });
+  };
+  const strict = parseCardText(text);
+  if (strict) add(strict.num, strict.total, strict.prefix);
+  for (const m of t.matchAll(/([0-9OoDQIlSsBZ|]{2,6})\s*\/\s*([0-9OoDQIlSsBZ|]{2,5})/g)) {
+    const a = fix(m[1]), b = fix(m[2]);
+    for (const x of new Set([a.slice(-3), a.slice(0, 3)])) for (const y of new Set([b.slice(0, 3), b.slice(-3)])) add(x, y);
+  }
+  // Schrägstrich verschluckt oder als Ziffer gelesen: "143195", "0587108"
+  for (const m of t.matchAll(/([0-9]{3})[0-9a-zA-Z]?([0-9]{3})(?![0-9])/g)) add(m[1], m[2]);
+  return out;
+}
+
+// Ausschnitte [x, y, Breite, Höhe] als Anteile der Karte und Aufbereitung [Glättung, Zielbreite, invertiert]
+const CORNERS = { left: [0, 0.925, 0.4, 0.06], leftBig: [0, 0.89, 0.5, 0.1], right: [0.55, 0.915, 0.45, 0.07] };
+const PASSES = [
+  ['left', 2, 900], ['left', 2.6, 620], ['leftBig', 1.5, 1000], ['left', 1.2, 900],
+  ['right', 2, 900], ['left', 2, 900, true], ['leftBig', 2.4, 800], ['right', 1.2, 900],
+];
+/** Liest die Nummernecke eines Kartenbilds mit Einstellung Nr. i */
+export function cornerText(img, i) {
+  const [w, h] = dims(img);
+  const [corner, blur, tw, invert = false] = PASSES[i % PASSES.length];
+  const [x, y, cw, ch] = CORNERS[corner];
+  return recognize(prepare(img, x * w, y * h, cw * w, ch * h, invert, tw, tw, blur * w / 1400));
+}
+/** Alle Einstellungen nacheinander; die Karte muss (fast) das ganze Bild füllen */
+export async function* cornerTexts(img, shouldStop = () => false) {
+  for (let i = 0; i < PASSES.length && !shouldStop(); i++) yield cornerText(img, i);
+}
+
+/** Kartenrahmen in Farbe aus dem Videobild (für den Bildvergleich), mit etwas Rand */
+export function captureColor(video, frameEl, margin = 0.06) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  const vr = video.getBoundingClientRect(), fr = frameEl.getBoundingClientRect();
+  const scale = Math.max(vr.width / vw, vr.height / vh);
+  const offX = (vr.width - vw * scale) / 2, offY = (vr.height - vh * scale) / 2;
+  const pad = fr.width * margin;
+  const sx = Math.max(0, (fr.left - pad - vr.left - offX) / scale), sy = Math.max(0, (fr.top - pad - vr.top - offY) / scale);
+  const sw = Math.min(vw - sx, (fr.width + 2 * pad) / scale), sh = Math.min(vh - sy, (fr.height + 2 * pad) / scale);
+  const c = document.createElement('canvas');
+  c.width = Math.round(sw); c.height = Math.round(sh);
+  c.getContext('2d').drawImage(video, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  return c;
+}
+
+/** Kartentext mit lateinischen Buchstaben lesen */
+export async function readText(canvas) {
+  // eslint-disable-next-line no-undef
+  textWorker ??= Tesseract.createWorker('eng');
+  return (await (await textWorker).recognize(canvas)).data.text || '';
+}
+
+// Je Sprache ein eigenes Lesemodell: nur das passende liest den Text mit hoher Sicherheit
+const ASIA_MODELS = [
+  ['ko', 'kor', /[가-힣]/g, 62], ['ja', 'jpn', /[ぁ-ヿ]/g, 66], ['zh-tw', 'chi_tra', /[一-鿿]/g, 101],
+  ['zh-cn', 'chi_sim', /[一-鿿]/g, 101], ['th', 'tha', /[ก-๛]/g, 75],
+];
+const asiaWorkers = {};
+/** Sprache asiatischer Karten am Textfeld bestimmen (null, wenn unklar). rect = Lage der Karte im Foto */
+export async function detectAsianLang(photo, rect, onProgress = () => {}) {
+  onProgress('Erkenne Sprache …');
+  const [W, H] = dims(photo);
+  const r = rect || { x: 0, y: 0, w: 1, h: 1 };
+  const x = Math.max(0, (r.x + 0.05 * r.w) * W), y = Math.max(0, (r.y + 0.6 * r.h) * H);
+  const w = Math.min(W - x, 0.9 * r.w * W), h = Math.min(H - y, 0.2 * r.h * H);
+  if (w < 50 || h < 20) return null;
+  const canvas = prepare(photo, x, y, w, h, false, 1000, 1000, w / 840);
+  let best = null, bestConf = 50;
+  for (const [lang, model, chars, sure] of ASIA_MODELS) {
+    asiaWorkers[model] ??= (async () => {
+      // eslint-disable-next-line no-undef
+      const wk = await Tesseract.createWorker(model);
+      await wk.setParameters({ tessedit_pageseg_mode: '6' });
+      return wk;
+    })();
+    asiaWorkers[model].catch(() => delete asiaWorkers[model]);
+    const { data } = await (await asiaWorkers[model]).recognize(canvas);
+    if ((data.text.match(chars) || []).length < 5) continue;
+    if (data.confidence >= sure) return lang;
+    if (data.confidence > bestConf) { best = lang; bestConf = data.confidence; }
+  }
+  return best;
+}
+
+/** Karte vor halbwegs einfarbigem Hintergrund freistellen und geraderücken; null, wenn das nicht geht */
+export function cropCard(img) {
+  const first = cardBox(img);
+  if (!first) return null;
+  let src = img, box = first;
+  if (Math.abs(first.angle) > 0.4 && Math.abs(first.angle) < 20) {
+    src = rotate(img, -first.angle, first.bg);
+    box = cardBox(src) || first;
+    if (box === first) src = img;
+  }
+  const c = document.createElement('canvas');
+  c.width = Math.round(box.w); c.height = Math.round(box.h);
+  c.getContext('2d').drawImage(src, box.x, box.y, box.w, box.h, 0, 0, c.width, c.height);
+  return c;
+}
+function cardBox(img) {
+  const [W, H] = dims(img);
+  const k = 240 / Math.max(W, H), w = Math.round(W * k), h = Math.round(H * k);
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h).data;
+  // Hintergrundfarbe = Median der Randpixel
+  const edge = [];
+  for (let x = 0; x < w; x++) edge.push(x, (h - 1) * w + x);
+  for (let y = 0; y < h; y++) edge.push(y * w, y * w + w - 1);
+  const med = [0, 1, 2].map(ch => edge.map(i => d[i * 4 + ch]).sort((a, b) => a - b)[edge.length >> 1]);
+  const isCard = i => Math.abs(d[i * 4] - med[0]) + Math.abs(d[i * 4 + 1] - med[1]) + Math.abs(d[i * 4 + 2] - med[2]) > 75;
+  if (edge.filter(isCard).length > edge.length * 0.35) return null; // unruhig oder Karte füllt das Bild
+  const cols = new Array(w).fill(0), rows = new Array(h).fill(0);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (isCard(y * w + x)) { cols[x]++; rows[y]++; }
+  const span = (arr, min) => [arr.findIndex(v => v > min), arr.length - 1 - [...arr].reverse().findIndex(v => v > min)];
+  const [x0, x1] = span(cols, Math.max(...cols) * 0.3), [y0, y1] = span(rows, Math.max(...rows) * 0.3);
+  const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+  if (bw / bh < 0.6 || bw / bh > 0.85 || bw < w * 0.25) return null;
+  // Neigung aus der Unterkante
+  const pts = [];
+  for (let x = Math.round(x0 + bw * 0.2); x < x0 + bw * 0.8; x++) {
+    let y = Math.min(h - 1, y1 + 8);
+    while (y > y0 && !isCard(y * w + x)) y--;
+    pts.push([x, y]);
+  }
+  const mx = pts.reduce((s, p) => s + p[0], 0) / pts.length, my = pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  const slope = pts.reduce((s, p) => s + (p[0] - mx) * (p[1] - my), 0) / pts.reduce((s, p) => s + (p[0] - mx) ** 2, 0);
+  return { x: x0 / k, y: y0 / k, w: bw / k, h: bh / k, angle: Math.atan(slope) * 180 / Math.PI, bg: `rgb(${med})` };
 }

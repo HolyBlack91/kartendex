@@ -133,6 +133,9 @@ export async function findByNumber(parsed, primary = 'de', onlyLangs = null) {
       }
     }));
   }));
+  // Fehlt ein Bild, das der gleichen Karte in einer anderen Sprache nehmen (gleiches Motiv)
+  const pics = new Map(results.filter(r => r.image).map(r => [r.id, r.image]));
+  for (const r of results) r.image ??= pics.get(r.id);
   // Internationale Sets nur einmal anzeigen (bevorzugte Sprache, sonst Englisch)
   const intlSeen = new Map();
   for (const r of results) {
@@ -144,6 +147,33 @@ export async function findByNumber(parsed, primary = 'de', onlyLangs = null) {
   const langRank = l => (l === primary ? 0 : INTL_LANGS.includes(l) ? 1 : 2 + ASIA_LANGS.indexOf(l));
   list.sort((a, b) => (b.hint - a.hint) || (langRank(a.lang) - langRank(b.lang)) || (b.release || '').localeCompare(a.release || ''));
   return list;
+}
+
+/**
+ * Karten in der Nähe einer (evtl. falsch gelesenen) Nummer: eine Ziffer anders oder benachbart.
+ * Nötig auch, weil Trainerkarten z. B. in koreanischen Sets anders sortiert sind als in japanischen.
+ */
+export async function findNear({ num, total, hints = [] }, langs = ['en', 'ja']) {
+  const hs = new Set(hints.map(h => h.toLowerCase()));
+  const pad = n => String(n).padStart(3, '0');
+  const lists = await Promise.all(langs.map(async lang => {
+    const sets = (await getSets(lang).catch(() => [])).filter(s => s.cardCount?.official === total);
+    return Promise.all(sets.map(async s => {
+      const set = await getSet(lang, s.id).catch(() => null);
+      return (set?.cards || []).filter(c => c.image).map(c => {
+        const n = Number(c.localId);
+        if (!n || n === num) return null;
+        const diff = [...pad(n)].filter((d, i) => d !== pad(num)[i]).length;
+        const dist = Math.abs(n - num);
+        if (diff > 1 && dist > 25) return null;
+        return {
+          ...c, lang, setName: set.name, setId: set.id, official: total, release: set.releaseDate,
+          hint: hs.has(set.id.toLowerCase()), exact: true, rank: diff === 1 ? 0 : dist,
+        };
+      }).filter(Boolean);
+    }));
+  }));
+  return lists.flat(2).sort((a, b) => (b.hint - a.hint) || (a.rank - b.rank)).slice(0, 160);
 }
 
 function matchLocalId(localId, num, prefix) {

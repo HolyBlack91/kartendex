@@ -1,6 +1,7 @@
-import * as api from './api.js?v=10';
-import * as store from './store.js?v=10';
-import * as scanner from './scanner.js?v=10';
+import * as api from './api.js?v=11';
+import * as store from './store.js?v=11';
+import * as scanner from './scanner.js?v=11';
+import { createSession, languageOf } from './identify.js?v=11';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -60,7 +61,7 @@ function renderCandidates(container, list) {
       sub: c.setName ? `${c.setName} · ${c.localId}${c.official ? '/' + c.official : ''}` : c.id,
       lang: c.lang,
       badge: owned ? owned + '×' : '',
-      onClick: () => openDetail(c.lang, c.id),
+      onClick: () => openDetail(c.lang, c.id, c.printed),
     }));
   }
 }
@@ -73,6 +74,7 @@ let loopTimer = null;
 let busy = false;
 let frameNo = 0;
 let last = { key: '', time: 0 };
+let unsure = {}; // Kamera: gelesene, aber nicht bestätigte Nummern → wie oft gesehen
 
 async function startCam(deviceId) {
   try {
@@ -148,29 +150,23 @@ function stopCam() {
   $('#cam-controls').hidden = true;
 }
 
-// abwechselnd: gelber Streifen / größerer Bereich, normal / invertiert (helle Schrift)
-const SCAN_MODES = [{ part: 0.17 }, { part: 0.17, invert: true }, { part: 0.3 }, { part: 0.3, invert: true }];
+// meist gezielt die Nummernecke, dazwischen der ganze untere Streifen (falls die Karte nicht genau im Rahmen liegt)
+const SCAN_MODES = [0, 1, { part: 0.17 }, 3, 2, { part: 0.3 }, 0, 4, { part: 0.17, invert: true }, 1];
 
 async function scanLoop() {
   if (!scanner.cameraRunning()) return;
   if (!busy && $('#sheet').hidden) {
     busy = true;
     try {
-      const canvas = scanner.captureStrip(video, frame, SCAN_MODES[frameNo++ % SCAN_MODES.length]);
-      if (canvas) {
-        const text = await scanner.recognize(canvas);
-        const parsed = scanner.parseCardText(text);
-        if (parsed) {
-          const key = `${parsed.prefix}${parsed.num}/${parsed.total}`;
-          if (key !== last.key || Date.now() - last.time > 8000) {
-            last = { key, time: Date.now() };
-            document.querySelector('.camera').classList.add('found');
-            navigator.vibrate?.(60);
-            scanStatus('Nummer erkannt – lese Kartentext …');
-            await enrich(parsed, scanner.captureCard(video, frame));
-            await lookup(parsed, { auto: true });
-            setTimeout(() => document.querySelector('.camera').classList.remove('found'), 800);
-          }
+      const mode = SCAN_MODES[frameNo++ % SCAN_MODES.length];
+      const wide = scanner.captureColor(video, frame, 0.12);
+      const photo = wide && (scanner.cropCard(wide) || scanner.captureColor(video, frame, 0));
+      if (photo) {
+        const strip = typeof mode === 'number' ? null : scanner.captureStrip(video, frame, mode);
+        const text = strip ? await scanner.recognize(strip) : await scanner.cornerText(photo, mode);
+        if (scanner.looseReadings(text).length) {
+          scanStatus('Nummer gelesen – vergleiche Kartenbild …');
+          await checkFrame(photo, text);
         } else {
           const clean = text.replace(/\s+/g, ' ').trim();
           scanStatus(clean ? `Gelesen: „${clean.slice(0, 40)}“ – noch keine Nummer erkannt` : 'Suche nach Kartennummer …');
@@ -181,7 +177,68 @@ async function scanLoop() {
     }
     busy = false;
   }
-  loopTimer = setTimeout(scanLoop, 250);
+  loopTimer = setTimeout(scanLoop, 60);
+}
+
+/** Kamerabild prüfen: nur eine am Bild bestätigte Karte wird geöffnet */
+async function checkFrame(photo, text) {
+  const session = createSession(photo);
+  let hit = await session.feed(text);
+  const p = scanner.parseCardText(text);
+  const key = p ? `${p.prefix}${p.num}/${p.total}` : '';
+  if (!hit && key) {
+    unsure[key] = (unsure[key] || 0) + 1;
+    if (unsure[key] % 3 === 2) hit = await session.near();
+  }
+  if (hit) {
+    unsure = {};
+    if (hit.card.id === last.key && Date.now() - last.time < 8000) { scanStatus(`${hit.card.name} – nächste Karte in den Rahmen halten`); return; }
+    document.querySelector('.camera').classList.add('found');
+    setTimeout(() => document.querySelector('.camera').classList.remove('found'), 800);
+    navigator.vibrate?.(60);
+    await openHit(hit, photo);
+    last = { key: hit.card.id, time: Date.now() };
+  } else if (key && unsure[key] === 3) {
+    showSuggestions(session);
+  } else {
+    scanStatus('Bild passt noch nicht – Karte ruhig und gerade in den Rahmen halten …');
+  }
+}
+
+/** Bestätigte Karte in der richtigen Sprache öffnen */
+async function openHit(hit, photo, textPromise = null) {
+  const { card, reading } = hit;
+  const chosen = store.getSettings().scanLang || 'auto';
+  scanStatus(`Gefunden: ${card.name} – erkenne Sprache …`);
+  let lang = chosen;
+  if (chosen === 'auto' || !api.familyOf(card.lang).includes(chosen)) {
+    lang = (await languageOf(card, textPromise, photo, scanStatus))
+      || store.getSettings().lang;
+    if (!api.familyOf(card.lang).includes(lang)) lang = card.lang;
+  }
+  // Trainerkarten sind z. B. in koreanischen Sets anders nummeriert: aufgedruckte Nummer merken
+  let printed = null;
+  if (hit.near && lang !== card.lang && api.ASIA_LANGS.includes(lang)) {
+    const full = await api.getCard(card.lang, card.id).catch(() => null);
+    if (full && full.category !== 'Pokemon') printed = String(reading.num).padStart(3, '0');
+  }
+  const shown = (await api.getCardWithFallback(lang, card.id).catch(() => null))?.card || card; // Name in der erkannten Sprache
+  lastResults = [{ ...card, name: shown.name, image: shown.image || card.image, lang, localId: printed || card.localId, printed }];
+  resultFilter = 'all';
+  renderScanResults();
+  scanStatus(`✓ ${shown.name} · ${printed || card.localId}/${card.official} · ${api.LANGS[lang]}`);
+  await openDetail(lang, card.id, printed);
+}
+
+/** Nichts sicher bestätigt: Vorschläge zeigen statt eine falsche Karte zu öffnen */
+function showSuggestions(session) {
+  lastResults = session.suggestions();
+  resultFilter = 'all';
+  renderScanResults();
+  scanStatus(lastResults.length
+    ? `Nicht ganz sicher – ${lastResults.length} mögliche Karten, ähnlichste zuerst. Tippe auf deine.`
+    : 'Keine passende Karte gefunden.');
+  return lastResults.length;
 }
 
 let lastResults = [];
@@ -200,18 +257,8 @@ function renderScanResults() {
   renderCandidates($('#scan-results'), resultFilter === 'all' ? lastResults : lastResults.filter(c => c.lang === resultFilter));
 }
 
-/** Kartentext lesen: Sprache bestimmen (bei "Automatisch") und Text für den Namensabgleich merken */
-async function enrich(parsed, canvas) {
-  if (!canvas) return;
-  const chosen = store.getSettings().scanLang || 'auto';
-  try {
-    const det = await scanner.detectCardLanguage(canvas, msg => scanStatus(msg), chosen === 'auto');
-    parsed.cardText = det.text;
-    if (chosen === 'auto' && !parsed.lang && det.lang) parsed.lang = det.lang;
-  } catch { /* ohne Zusatzinfos weiter */ }
-}
-
-async function lookup(parsed, { auto = false } = {}) {
+/** Suche nur über die Nummer (Eingabe von Hand, ohne Foto) */
+async function lookup(parsed) {
   let label = `${parsed.prefix}${String(parsed.num).padStart(3, '0')}/${parsed.prefix}${parsed.total}`;
   scanStatus(`Erkannt: ${label} – suche Karte …`);
   const out = $('#scan-results');
@@ -232,22 +279,17 @@ async function lookup(parsed, { auto = false } = {}) {
       list = await api.findByNumber(parsed, store.getSettings().lang);
     }
     if (chosen === 'auto' && parsed.lang) label += ` · ${api.LANGS[parsed.lang]} erkannt`;
-    // Kartenname mit dem gelesenen Text abgleichen (hilft vor allem bei Trainerkarten)
-    if (parsed.cardText) for (const c of list) c.nameMatch = scanner.nameScore(c.name, parsed.cardText);
-    list.sort((a, b) => ((b.hint ? 1 : 0) - (a.hint ? 1 : 0)) || ((b.nameMatch || 0) - (a.nameMatch || 0)) || ((b.exact ? 1 : 0) - (a.exact ? 1 : 0)));
+    list.sort((a, b) => ((b.hint ? 1 : 0) - (a.hint ? 1 : 0)) || ((b.exact ? 1 : 0) - (a.exact ? 1 : 0)));
     lastResults = list;
     resultFilter = 'all';
     if (!list.length) {
       out.innerHTML = '';
-      scanStatus(`${label}: keine passende Karte gefunden.${auto ? ' Weiter scannen …' : ' Stimmt die Nummer? Sonst probier die Namenssuche.'}`);
+      scanStatus(`${label}: keine passende Karte gefunden. Stimmt die Nummer? Sonst probier die Namenssuche.`);
       return 0;
     }
     renderScanResults();
     const [a, b] = list;
-    const sure = list.length === 1
-      || (a.hint && !b.hint)
-      || (a.exact && !b.exact && !b.nameMatch)
-      || ((a.nameMatch || 0) >= 0.5 && (a.nameMatch || 0) > (b.nameMatch || 0));
+    const sure = list.length === 1 || (a.hint && !b.hint) || (a.exact && !b.exact);
     scanStatus(sure ? `${label}: ${a.name}` : `${label}: ${list.length} mögliche Karten – vergleiche die Bilder und tippe auf deine`);
     if (sure) openDetail(a.lang, a.id);
     return list.length;
@@ -283,28 +325,75 @@ async function scanPhoto(e) {
     await img.decode();
     scanStatus('Texterkennung wird geladen …');
     await scanner.initOcr();
-    const tried = new Set();
-    let bestImage = img;
     photoCancel = false;
     $('#btn-photo-pick').hidden = false;
-    for await (const cand of scanner.photoCandidates(img, msg => scanStatus(msg), () => photoCancel)) {
-      bestImage = cand.image;
-      if (photoCancel || !cand.parsed) break;
-      const key = cand.parsed.num + '/' + cand.parsed.total;
-      if (tried.has(key)) continue;
-      tried.add(key);
-      scanStatus('Nummer erkannt – lese Kartentext …');
-      await enrich(cand.parsed, scanner.captureWhole(cand.image));
-      if (await lookup(cand.parsed) > 0) return;
-    }
+    $('#scan-results').innerHTML = $('#scan-filter').innerHTML = '';
+    const res = await identifyPhoto(img);
     $('#btn-photo-pick').hidden = true;
-    await openPick(bestImage, photoCancel ? '' : 'Automatisch keine passende Kartennummer gefunden.');
+    if (res.hit) return await openHit(res.hit, res.image, res.text);
+    if (!photoCancel && res.session && showSuggestions(res.session)) return;
+    await openPick(res.image, photoCancel ? '' : 'Automatisch keine passende Kartennummer gefunden.');
   } catch (err) {
     scanStatus('Fehler: ' + err.message);
   } finally {
     $('#btn-photo-pick').hidden = true;
     URL.revokeObjectURL(url);
   }
+}
+
+/** Karte auf einem Foto bestimmen: erst gezielt die Nummernecke, dann das ganze Foto */
+async function identifyPhoto(img) {
+  const stop = () => photoCancel;
+  const w = img.naturalWidth, h = img.naturalHeight;
+  const k = Math.min(1, 3200 / Math.max(w, h));
+  const base = document.createElement('canvas');
+  base.width = Math.round(w * k); base.height = Math.round(h * k);
+  base.getContext('2d').drawImage(img, 0, 0, base.width, base.height);
+  let rots = [0];
+  if (w > h * 1.1) { // Karten sind hochkant → Foto ist gedreht
+    scanStatus('Erkenne Ausrichtung …');
+    const o = await scanner.osd(scanner.captureWhole(base)).catch(() => null);
+    rots = o && o.deg % 180 === 90 ? [o.deg, 360 - o.deg] : [90, 270];
+  }
+  let first = null;
+  for (const rot of rots) {
+    const turned = rot ? scanner.rotate(base, rot) : base;
+    const image = scanner.cropCard(turned) || turned;
+    const session = createSession(image);
+    const text = scanner.readText(scanner.captureWhole(image)); // läuft nebenher für die Sprache
+    text.catch(() => {});
+    first ??= { image, session, text };
+    let n = 0;
+    scanStatus('Lese Kartennummer …');
+    for await (const t of scanner.cornerTexts(image, stop)) {
+      const hit = await session.feed(t);
+      if (hit) return { hit, image, text };
+      scanStatus(`Lese Kartennummer … (Versuch ${++n + 1})`);
+      if (n === 4 && session.readings().length) {
+        scanStatus('Vergleiche ähnliche Karten …');
+        const near = await session.near();
+        if (near) return { hit: near, image, text };
+      }
+    }
+  }
+  if (!photoCancel) {
+    scanStatus('Nummer nicht lesbar – suche über den Namen …');
+    const hit = await first.session.byName(await first.text.catch(() => ''), store.getSettings().lang);
+    if (hit) return { hit, image: first.image, text: first.text };
+  }
+  // Karte füllt das Foto nicht aus → ganzes Foto absuchen (höchstens 60 Sekunden)
+  const end = Date.now() + 60000;
+  const sessions = new Map([[first.image, first.session]]);
+  let lastSession = first.session;
+  for await (const cand of scanner.photoCandidates(base, scanStatus, () => photoCancel || Date.now() > end)) {
+    if (!cand.parsed || photoCancel) break;
+    if (!sessions.has(cand.image)) sessions.set(cand.image, createSession(cand.image));
+    const session = lastSession = sessions.get(cand.image);
+    const p = cand.parsed;
+    const hit = await session.feed(`${(p.hints || []).join(' ')} ${p.prefix}${p.num}/${p.total}`) || await session.feed(cand.text) || await session.near();
+    if (hit) return { hit, image: cand.image };
+  }
+  return { image: first.image, session: lastSession.suggestions().length ? lastSession : first.session };
 }
 let photoCancel = false;
 $('#btn-photo-pick').addEventListener('click', () => { photoCancel = true; scanStatus('Einen Moment …'); });
@@ -343,19 +432,24 @@ $('#pick-img').addEventListener('click', async e => {
   $('#pick-status').textContent = 'Lese Nummer …';
   try {
     let seen = '';
+    let unsureSession = null;
     // Nummer kann waagrecht oder (bei gedrehtem Foto) senkrecht stehen
     const sources = [[pickSrc, x, y], [scanner.rotate(pickSrc, 90), pickSrc.height - y, x], [scanner.rotate(pickSrc, 270), y, pickSrc.width - x]];
     for (const [src, sx, sy] of sources) {
+      const session = createSession(src);
       for (const make of scanner.regionsAround(src, sx, sy)) {
         const text = await scanner.recognize(make());
         seen = seen || text.replace(/\s+/g, ' ').trim();
-        const parsed = scanner.parseCardText(text);
-        if (!parsed) continue;
-        $('#pick').hidden = true;
-        await enrich(parsed, scanner.captureWhole(pickSrc));
-        if (await lookup(parsed) > 0) return;
-        $('#pick').hidden = false;
+        const hit = await session.feed(text);
+        if (hit) { $('#pick').hidden = true; await openHit(hit, src); return; }
+        if (session.suggestions().length) unsureSession ??= session;
       }
+    }
+    if (unsureSession) {
+      const hit = await unsureSession.near();
+      $('#pick').hidden = true;
+      if (hit) await openHit(hit, unsureSession.photo); else showSuggestions(unsureSession);
+      return;
     }
     $('#pick-status').textContent = seen
       ? `Gelesen: „${seen.slice(0, 50)}“ – keine passende Nummer. Tippe nochmal genau auf die Nummer oder gib sie von Hand ein.`
@@ -408,13 +502,13 @@ $('#sheet-close').addEventListener('click', closeSheet);
 sheet.addEventListener('click', e => { if (e.target === sheet) closeSheet(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !sheet.hidden) closeSheet(); });
 
-async function openDetail(lang, id) {
+async function openDetail(lang, id, printed = null) {
   sheet.hidden = false;
   $('#sheet-content').innerHTML = '<div class="spinner"></div>';
   try {
     const { card, dataLang } = await api.getCardWithFallback(lang, id);
     if (!card) { $('#sheet-content').innerHTML = `<p>Diese Karte gibt es nicht auf ${esc(api.LANGS[lang] || lang)}.</p>`; return; }
-    current = { lang, card, dataLang };
+    current = { lang, card, dataLang, printed: printed && printed !== card.localId ? printed : null };
     renderDetail();
   } catch (e) {
     $('#sheet-content').innerHTML = `<p>Konnte Karte nicht laden: ${esc(e.message)}</p>`;
@@ -423,6 +517,7 @@ async function openDetail(lang, id) {
 
 function renderDetail() {
   const { lang, card } = current;
+  const localId = current.printed || card.localId; // Nummer, wie sie auf der Karte steht
   const variants = api.variantsOf(card);
   const cm = card.pricing?.cardmarket;
   const all = store.entriesForCard(card.id);
@@ -458,7 +553,7 @@ function renderDetail() {
         <h2>${esc(card.name)}</h2>
         <div class="d-meta">
           <div>Set: <b>${esc(card.set?.name)}</b></div>
-          <div>Nummer: <b>${esc(card.localId)}${card.set?.cardCount?.official ? '/' + card.set.cardCount.official : ''}</b></div>
+          <div>Nummer: <b>${esc(localId)}${card.set?.cardCount?.official ? '/' + card.set.cardCount.official : ''}</b></div>
           ${card.rarity ? `<div>Seltenheit: <b>${esc(card.rarity)}</b></div>` : ''}
           ${card.category ? `<div>Kategorie: <b>${esc(card.category)}</b>${card.stage ? ' · ' + esc(card.stage) : ''}</div>` : ''}
           ${card.hp ? `<div>KP: <b>${esc(card.hp)}</b>${card.types ? ' · ' + esc(card.types.join(', ')) : ''}</div>` : ''}
@@ -469,7 +564,7 @@ function renderDetail() {
       </div>
     </div>
     <div class="owned ${total ? 'yes' : 'no'}">${esc(ownedText)}</div>
-    ${current.dataLang !== lang ? `<p class="note">ℹ️ Für die Ausgabe auf ${esc(api.LANGS[lang])} gibt es in der Datenbank keine Kartendaten. Bild, Name und Preise stammen von der gleichen Karte auf ${esc(api.LANGS[current.dataLang])} (gleiches Set, gleiche Nummer). In deiner Sammlung wird sie als ${esc(LANG_SHORT(lang))} gespeichert.</p>` : ''}
+    ${current.dataLang !== lang ? `<p class="note">ℹ️ Für die Ausgabe auf ${esc(api.LANGS[lang])} gibt es in der Datenbank keine Kartendaten. Bild, Name und Preise stammen von der gleichen Karte auf ${esc(api.LANGS[current.dataLang])} (gleiches Set${current.printed ? `, dort Nummer ${esc(card.localId)}` : ''}).${card.category !== 'Pokemon' && !current.printed ? ' Achtung: Trainerkarten können in dieser Sprache anders nummeriert sein – vergleiche das Bild.' : ''} In deiner Sammlung wird sie als ${esc(LANG_SHORT(lang))} gespeichert.</p>` : ''}
 
     <h3 class="section-title">Kartensprache</h3>
     <div class="langs">${langChips}</div>
@@ -504,7 +599,7 @@ function renderDetail() {
     const d = Number(b.dataset.d);
     const n = store.changeCount({
       lang, cardId: card.id, variant: v, name: card.name,
-      setName: card.set?.name, setId: card.set?.id, localId: card.localId,
+      setName: card.set?.name, setId: card.set?.id, localId,
       official: card.set?.cardCount?.official, image: card.image, rarity: card.rarity,
       priceEur: api.priceEur(card, v), priceUpdated: Date.now(),
     }, d);
@@ -583,7 +678,7 @@ function renderCollection() {
       lang: e.lang,
       badge: e.count + '×',
       value: e.priceEur ? `${fmtEur(e.priceEur)}${e.count > 1 ? ' · ges. ' + fmtEur(e.priceEur * e.count) : ''}` : 'kein Preis',
-      onClick: () => openDetail(e.lang, e.cardId),
+      onClick: () => openDetail(e.lang, e.cardId, e.localId),
     }));
   }
 }
@@ -640,4 +735,4 @@ $('#import-input').addEventListener('change', async e => {
 });
 
 // Debug-Zugriff für Tests in der Browser-Konsole
-window.kartendex = { api, store, scanner, openDetail, lookup };
+window.kartendex = { api, store, scanner, openDetail, lookup, createSession };
